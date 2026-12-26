@@ -3,8 +3,15 @@ name: Tests
 on:
   push:
     branches: [main]
+    paths-ignore: &documents
+      - "*.md"
+      - "**/README.md"
+      - "LICENSE"
+      - ".gitignore"
+      - ".github/workflows/release.yml"
   pull_request:
     branches: [main]
+    paths-ignore: *documents
 
 jobs:
   test:
