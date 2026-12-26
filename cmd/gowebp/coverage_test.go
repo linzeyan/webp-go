@@ -49,7 +49,7 @@ func TestGifDisposalBackground(t *testing.T) {
 	// Frame 0 disposes to background, so frame 1 composites onto a cleared
 	// canvas: a pixel outside the green sub-rect must be transparent, and the
 	// sub-rect itself must be green.
-	frame1 := ani.Images[1].(*image.RGBA)
+	frame1 := loadFrame(ani, 1)
 	if a := frame1.RGBAAt(0, 0).A; a != 0 {
 		t.Errorf("disposed pixel alpha = %d, want 0 (transparent)", a)
 	}
@@ -59,9 +59,37 @@ func TestGifDisposalBackground(t *testing.T) {
 }
 
 func TestGifDisposalPrevious(t *testing.T) {
+	// Frame 0 is taken away again, so frame 1 is alone on an empty canvas.
 	ani := gifToAnimation(partialGIF(gif.DisposalPrevious))
-	if len(ani.Images) != 2 {
-		t.Fatalf("frames = %d, want 2", len(ani.Images))
+	if c := loadFrame(ani, 0).RGBAAt(0, 0); c.R == 0 {
+		t.Errorf("frame 0 = %v, want red", c)
+	}
+	frame1 := loadFrame(ani, 1)
+	if a := frame1.RGBAAt(0, 0).A; a != 0 {
+		t.Errorf("disposed pixel alpha = %d, want 0 (transparent)", a)
+	}
+	if c := frame1.RGBAAt(3, 3); c.G == 0 || c.R != 0 {
+		t.Errorf("sub-rect pixel = %v, want green", c)
+	}
+}
+
+func loadFrame(ani *gowebp.Animation, i int) *image.RGBA {
+	return ani.Images[i].(gifFrame).Load().(*image.RGBA)
+}
+
+// TestGifFramesLoadInAnyOrder: frames are encoded several at a time, so a later
+// one can be asked for first, and each still builds on the one before it.
+func TestGifFramesLoadInAnyOrder(t *testing.T) {
+	ani := gifToAnimation(partialGIF(gif.DisposalNone))
+	frame1, frame0 := loadFrame(ani, 1), loadFrame(ani, 0)
+	if c := frame0.RGBAAt(3, 3); c.R == 0 || c.G != 0 {
+		t.Errorf("frame 0 = %v, want red without the green of frame 1", c)
+	}
+	if c := frame1.RGBAAt(3, 3); c.G == 0 || c.R != 0 {
+		t.Errorf("frame 1 inside = %v, want green", c)
+	}
+	if c := frame1.RGBAAt(0, 0); c.R == 0 {
+		t.Errorf("frame 1 outside = %v, want the red of frame 0", c)
 	}
 }
 

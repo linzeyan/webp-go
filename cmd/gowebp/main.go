@@ -25,6 +25,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/linzeyan/webp-go"
 )
@@ -218,8 +219,8 @@ func convert(data []byte, o *gowebp.Options, maxPixels int64) ([]byte, error) {
 			return nil, fmt.Errorf("decode gif: %w", err)
 		}
 		if len(g.Image) > 1 {
-			// Each frame is composited onto a full-canvas RGBA, so bound the
-			// total pixel volume before the per-frame cloning in gifToAnimation.
+			// Each frame is encoded as a full canvas, so bound the total pixel
+			// volume.
 			if err := checkPixels(int64(cfg.Width), int64(cfg.Height), int64(len(g.Image)), maxPixels); err != nil {
 				return nil, err
 			}
@@ -255,28 +256,14 @@ func gifToAnimation(g *gif.GIF) *gowebp.Animation {
 		w, h = b.Dx(), b.Dy()
 	}
 
-	canvas := image.NewRGBA(image.Rect(0, 0, w, h))
+	canvas := &gifCanvas{g: g, img: image.NewRGBA(image.Rect(0, 0, w, h)), drawn: map[int]*image.RGBA{}}
 	ani := &gowebp.Animation{
 		LoopCount:       uint16(g.LoopCount),
 		BackgroundColor: 0x00000000, // transparent
 	}
 
-	for i, frame := range g.Image {
-		disposal := byte(0)
-		if i < len(g.Disposal) {
-			disposal = g.Disposal[i]
-		}
-
-		var saved *image.RGBA
-		if disposal == gif.DisposalPrevious {
-			saved = cloneRGBA(canvas)
-		}
-
-		// draw.Over honors the frame's transparent palette entry, leaving the
-		// canvas untouched where the frame is transparent.
-		draw.Draw(canvas, frame.Bounds(), frame, frame.Bounds().Min, draw.Over)
-
-		ani.Images = append(ani.Images, cloneRGBA(canvas))
+	for i := range g.Image {
+		ani.Images = append(ani.Images, gifFrame{canvas, i})
 
 		delay := 10 // GIF delay is in 1/100 s; 0 (often "as fast as possible") → 100ms
 		if i < len(g.Delay) && g.Delay[i] > 0 {
@@ -284,17 +271,72 @@ func gifToAnimation(g *gif.GIF) *gowebp.Animation {
 		}
 		ani.Durations = append(ani.Durations, uint(delay*10))
 		ani.Disposals = append(ani.Disposals, 1)
-
-		// Restore the canvas for the next frame per this frame's disposal.
-		switch disposal {
-		case gif.DisposalBackground:
-			clearRect(canvas, frame.Bounds())
-		case gif.DisposalPrevious:
-			copy(canvas.Pix, saved.Pix)
-		}
 	}
 
 	return ani
+}
+
+// gifFrame is one full-canvas frame of a GIF. The encoder calls Load, once,
+// when the frame's turn has come, so that a long animation is never in memory
+// as a whole.
+type gifFrame struct {
+	canvas *gifCanvas
+	index  int
+}
+
+func (f gifFrame) ColorModel() color.Model { return color.RGBAModel }
+func (f gifFrame) Bounds() image.Rectangle { return f.canvas.img.Rect }
+func (f gifFrame) At(x, y int) color.Color { panic("gowebp: Load the frame of a GIF first") }
+func (f gifFrame) Load() image.Image       { return f.canvas.load(f.index) }
+
+// gifCanvas draws the frames of a GIF one on top of the other.
+type gifCanvas struct {
+	mu    sync.Mutex
+	g     *gif.GIF
+	img   *image.RGBA
+	next  int                 // the first frame that is not drawn yet
+	drawn map[int]*image.RGBA // frames that are drawn, but not loaded yet
+}
+
+// load returns a frame, and forgets it. Frames are encoded several at a time,
+// so the ones before it may still be waiting for their turn here.
+func (c *gifCanvas) load(index int) *image.RGBA {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for ; c.next <= index; c.next++ {
+		c.drawn[c.next] = c.draw(c.next)
+	}
+	img := c.drawn[index]
+	delete(c.drawn, index)
+	return img
+}
+
+func (c *gifCanvas) draw(index int) *image.RGBA {
+	frame := c.g.Image[index]
+	c.g.Image[index] = nil // not needed again
+	disposal := byte(0)
+	if index < len(c.g.Disposal) {
+		disposal = c.g.Disposal[index]
+	}
+
+	var saved *image.RGBA
+	if disposal == gif.DisposalPrevious {
+		saved = cloneRGBA(c.img)
+	}
+
+	// draw.Over honors the frame's transparent palette entry, leaving the
+	// canvas untouched where the frame is transparent.
+	draw.Draw(c.img, frame.Bounds(), frame, frame.Bounds().Min, draw.Over)
+	img := cloneRGBA(c.img)
+
+	// Restore the canvas for the next frame per this frame's disposal.
+	switch disposal {
+	case gif.DisposalBackground:
+		clearRect(c.img, frame.Bounds())
+	case gif.DisposalPrevious:
+		copy(c.img.Pix, saved.Pix)
+	}
+	return img
 }
 
 func cloneRGBA(src *image.RGBA) *image.RGBA {

@@ -478,10 +478,22 @@ func writeFrames(ctx context.Context, ani *Animation, o *Options) ([][]byte, boo
     return parts, hasAlpha, nil
 }
 
+// lazyImage is an animation frame whose pixels are made when it is encoded. The
+// command-line tool uses it to keep only the frames in memory that are being
+// encoded. Load is called once per frame, from several goroutines, in roughly
+// the order of the frames.
+type lazyImage interface {
+    Load() image.Image
+}
+
 // encodeFramePayload encodes a single animation frame into the sub-chunks that
 // go inside its ANMF chunk (an optional ALPH chunk plus a VP8/VP8L one). It
 // holds no shared state, so writeFrames can call it from many goroutines.
 func encodeFramePayload(ctx context.Context, img image.Image, lossy bool, quality float32, method, nearLossless int) ([][]byte, bool, error) {
+    if lazy, ok := img.(lazyImage); ok {
+        img = lazy.Load()
+    }
+
     if !lossy {
         stream, alpha, err := writeBitStream(ctx, img, method, nearLossless)
         if err != nil {
