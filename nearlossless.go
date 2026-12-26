@@ -1,10 +1,8 @@
 package gowebp
 
-import "image"
-
-// applyNearLossless reduces the precision of R/G/B in smooth regions of img,
-// in place, trading a small bounded error for better compressibility. It is a
-// preprocessing pass for the lossless (VP8L) encoder.
+// applyNearLossless reduces the precision of R/G/B in smooth regions of an
+// image, in place, trading a small bounded error for better compressibility. It
+// is a preprocessing pass for the lossless (VP8L) encoder.
 //
 // bits is the maximum number of low bits that may be dropped. A channel value
 // is discretized only where the pixel is interior and all four of its 4-
@@ -17,47 +15,48 @@ import "image"
 // 2^(bits-1) away from clamping boundaries); the decode stays exact relative to
 // the discretized pixels, so the output is still a valid lossless WebP of the
 // preprocessed image.
-func applyNearLossless(img *image.NRGBA, bits int) {
+func applyNearLossless(pixels []uint32, width, height, bits int) {
     if bits <= 0 {
         return
     }
 
-    b := img.Bounds()
-    w, h := b.Dx(), b.Dy()
-    if w < 3 || h < 3 {
+    if width < 3 || height < 3 {
         return // no interior pixels to touch
     }
 
-    // Read neighbor values from an unmodified copy so discretization of one
+    // Read neighbor values from unmodified rows so discretization of one
     // pixel cannot feed into the smoothness test of the next.
-    src := make([]byte, len(img.Pix))
-    copy(src, img.Pix)
+    above := make([]uint32, width)
+    row := make([]uint32, width)
+    copy(above, pixels)
 
     thr := 1 << bits
 
-    for y := 1; y < h-1; y++ {
-        for x := 1; x < w-1; x++ {
-            off := y*img.Stride + x*4
-            for c := 0; c < 3; c++ { // R, G, B only; alpha kept exact
-                v := int(src[off+c])
-                l := int(src[off-4+c])
-                r := int(src[off+4+c])
-                t := int(src[off-img.Stride+c])
-                d := int(src[off+img.Stride+c])
+    for y := 1; y < height-1; y++ {
+        out := pixels[y*width:][:width]
+        below := pixels[(y+1)*width:][:width]
+        copy(row, out)
+
+        for x := 1; x < width-1; x++ {
+            for shift := 0; shift < 24; shift += 8 { // B, G, R only; alpha kept exact
+                v := int(row[x] >> shift & 0xff)
+                l := int(row[x-1] >> shift & 0xff)
+                r := int(row[x+1] >> shift & 0xff)
+                t := int(above[x] >> shift & 0xff)
+                d := int(below[x] >> shift & 0xff)
                 if absDiff(v, l) < thr && absDiff(v, r) < thr &&
                     absDiff(v, t) < thr && absDiff(v, d) < thr {
-                    img.Pix[off+c] = discretizeChannel(uint8(v), bits)
+                    out[x] = out[x]&^(0xff<<shift) | uint32(discretizeChannel(uint8(v), bits))<<shift
                 }
             }
         }
+
+        above, row = row, above
     }
 }
 
 func absDiff(a, b int) int {
-    if a < b {
-        return b - a
-    }
-    return a - b
+    return max(a-b, b-a)
 }
 
 // discretizeChannel rounds v to the nearest multiple of 2^bits, clamped to

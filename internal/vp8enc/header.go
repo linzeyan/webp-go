@@ -160,13 +160,13 @@ func WriteMBModes(e *BoolEncoder, predY16, predC8 int) {
 //   input context for the NEXT MB to the right).
 // aboveModes is also updated in place to reflect the bottom-row modes
 // of this MB.
-func WriteMBModesBPred(e *BoolEncoder, modes *[4][4]int, aboveModes *[4]int, leftModes *[4]int, predC8 int) {
+func WriteMBModesBPred(e *BoolEncoder, modes *[4][4]uint8, aboveModes *[4]int, leftModes *[4]int, predC8 int) {
 	e.WriteBit(0, 145) // usePredY16 = false (B_PRED)
 
 	for j := 0; j < 4; j++ {
 		l := leftModes[j]
 		for i := 0; i < 4; i++ {
-			mode := modes[j][i]
+			mode := int(modes[j][i])
 			writeI4Mode(e, mode, aboveModes[i], l)
 			l = mode
 			aboveModes[i] = mode

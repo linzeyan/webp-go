@@ -8,6 +8,7 @@ import (
 	"image"
 	"io"
 	"math"
+	"slices"
 )
 
 // EncodeOptions carries VP8 frame-level tuning that the package-level
@@ -55,104 +56,14 @@ func EncodeFrameContext(ctx context.Context, w io.Writer, img image.Image, opts 
 		return errors.New("vp8enc: image exceeds VP8 max dimension 16383")
 	}
 
-	frame := RGBAToFrame(img)
-
 	baseQ := qualityToQI(opts.Quality)
-	quant := NewQuantizer(baseQ)
 
-	enc := newEncState(frame, quant, opts)
-	if err := enc.encodeAllMBs(ctx); err != nil {
+	p0Bytes, p1Bytes, err := encodePartitions(ctx, img, baseQ, opts, maxFirstPartition)
+	if err != nil {
 		return err
 	}
 
-	// Partition 0: frame-level header + per-MB modes.
-	p0 := NewBoolEncoder()
-	WriteHeaderInit(p0)
-	WriteSegmentHeaderOff(p0)
-	// Enable the normal loop filter with a level derived from the
-	// quantizer. Larger QI (coarser quant) needs a stronger filter to
-	// hide block boundaries. libwebp uses a similar linear mapping.
-	filterLevel := baseQ/8 + 2
-	if filterLevel > 63 {
-		filterLevel = 63
-	}
-	WriteFilterHeader(p0, false, filterLevel, 0)
-	WriteLog2NumParts(p0, 0)
-	WriteQuantHeader(p0, baseQ)
-	WriteRefreshEntropyProbs(p0)
-	WriteTokenProbUpdates(p0)
-	// Enable per-MB skip bit. Calibrate skipProb ≈ P(skip=0) × 255
-	// against the actual skip rate of this frame so non-skipping MBs
-	// (the common case) cost fewer bits. Clamped to [8, 247] to
-	// avoid degenerate extreme probabilities.
-	skipped := 0
-	for _, mb := range enc.mbs {
-		if mb.skip {
-			skipped++
-		}
-	}
-	total := len(enc.mbs)
-	skipProb := uint8(160)
-	if total > 0 {
-		p := int(float64(total-skipped) / float64(total) * 255)
-		if p < 8 {
-			p = 8
-		}
-		if p > 247 {
-			p = 247
-		}
-		skipProb = uint8(p)
-	}
-	WriteSkipProb(p0, true, skipProb)
-
-	// Partition-0 mode coding context. leftPredMode[j] is the last (right)
-	// column of per-sub-block I4 modes in the MB immediately to the left
-	// of the current MB (reset at the start of each MB row).
-	// upPredMode[mbx*4+i] is the bottom-row of I4 modes for the MB at
-	// column mbx, position i. Used as "above" context for subsequent MBs.
-	upPredMode := make([]int, enc.frame.MBWidth*4)
-	for mby := 0; mby < enc.frame.MBHeight; mby++ {
-		leftPredMode := [4]int{ModeI4DC, ModeI4DC, ModeI4DC, ModeI4DC}
-		for mbx := 0; mbx < enc.frame.MBWidth; mbx++ {
-			mb := enc.mbs[mby*enc.frame.MBWidth+mbx]
-			// Emit skip bit first, as the decoder expects. Must use
-			// the same skipProb we wrote to the header.
-			if mb.skip {
-				p0.WriteBit(1, int(skipProb))
-			} else {
-				p0.WriteBit(0, int(skipProb))
-			}
-			if mb.isI16 {
-				WriteMBModes(p0, mb.yMode, mb.uvMode)
-				// I16 MBs propagate their Y mode as the context for all
-				// 4 edge positions for neighbor MBs.
-				fill := i16ToI4Context(mb.yMode)
-				for i := 0; i < 4; i++ {
-					upPredMode[mbx*4+i] = fill
-					leftPredMode[i] = fill
-				}
-			} else {
-				var above [4]int
-				for i := 0; i < 4; i++ {
-					above[i] = upPredMode[mbx*4+i]
-				}
-				left := leftPredMode
-				WriteMBModesBPred(p0, &mb.i4Modes, &above, &left, mb.uvMode)
-				for i := 0; i < 4; i++ {
-					upPredMode[mbx*4+i] = above[i]
-				}
-				leftPredMode = left
-			}
-		}
-	}
-
-	p0Bytes := p0.Finish()
-	p1Bytes := enc.p1.Finish()
-
 	fps := uint32(len(p0Bytes))
-	if fps >= 1<<19 {
-		return errors.New("vp8enc: first partition exceeds 19-bit size field")
-	}
 	tag := uint32(0) | (0 << 1) | (1 << 4) | (fps << 5)
 
 	var header [10]byte
@@ -177,6 +88,143 @@ func EncodeFrameContext(ctx context.Context, w io.Writer, img image.Image, opts 
 		return err
 	}
 	return nil
+}
+
+// encodePartitions returns the partition with the header and the modes, which
+// has to be smaller than limit, and the one with the coefficients.
+func encodePartitions(ctx context.Context, img image.Image, baseQ int, opts EncodeOptions, limit int) ([]byte, []byte, error) {
+	var minGain int64
+	for {
+		enc := newEncState(RGBAToFrame(img), NewQuantizer(baseQ), opts)
+		enc.minGain = minGain
+		if err := enc.encodeAllMBs(ctx); err != nil {
+			return nil, nil, err
+		}
+		p0 := enc.firstPartition(baseQ)
+		if len(p0) < limit {
+			return p0, enc.p1.Finish(), nil
+		}
+
+		var ok bool
+		if minGain, ok = enc.stricterGain(len(p0), limit); !ok {
+			return nil, nil, errors.New("vp8enc: first partition exceeds 19-bit size field")
+		}
+	}
+}
+
+// maxFirstPartition is the first size that does not fit in the 19 bits the
+// frame tag has for the partition with the modes.
+const maxFirstPartition = 1 << 19
+
+// stricterGain returns the gain from which on a macroblock may use B_PRED so
+// that a first partition of the given size will fit in limit. It is false when there is
+// nothing left to save.
+func (s *encState) stricterGain(size, limit int) (int64, bool) {
+	var gains []int64
+	for _, mb := range s.mbs {
+		if !mb.isI16 {
+			gains = append(gains, mb.gain)
+		}
+	}
+	if len(gains) == 0 {
+		return 0, false
+	}
+	slices.Sort(gains)
+
+	// The modes of a B_PRED macroblock take tens of bits, those of the others
+	// about 5. A tenth of the space is left free, as every macroblock that
+	// changes also changes how its neighbors are predicted.
+	const plainBits = 5
+	extra := size*8 - len(s.mbs)*plainBits
+	room := limit*8*9/10 - len(s.mbs)*plainBits
+	keep := max(0, len(gains)*room/extra)
+	return max(1, gains[len(gains)-1-min(keep, len(gains)-1)]), true
+}
+
+// firstPartition returns the frame-level header and the per-MB modes.
+func (s *encState) firstPartition(baseQ int) []byte {
+	// Partition 0: frame-level header + per-MB modes.
+	p0 := NewBoolEncoder()
+	WriteHeaderInit(p0)
+	WriteSegmentHeaderOff(p0)
+	// Enable the normal loop filter with a level derived from the
+	// quantizer. Larger QI (coarser quant) needs a stronger filter to
+	// hide block boundaries. libwebp uses a similar linear mapping.
+	filterLevel := baseQ/8 + 2
+	if filterLevel > 63 {
+		filterLevel = 63
+	}
+	WriteFilterHeader(p0, false, filterLevel, 0)
+	WriteLog2NumParts(p0, 0)
+	WriteQuantHeader(p0, baseQ)
+	WriteRefreshEntropyProbs(p0)
+	WriteTokenProbUpdates(p0)
+	// Enable per-MB skip bit. Calibrate skipProb ≈ P(skip=0) × 255
+	// against the actual skip rate of this frame so non-skipping MBs
+	// (the common case) cost fewer bits. Clamped to [8, 247] to
+	// avoid degenerate extreme probabilities.
+	skipped := 0
+	for _, mb := range s.mbs {
+		if mb.skip {
+			skipped++
+		}
+	}
+	total := len(s.mbs)
+	skipProb := uint8(160)
+	if total > 0 {
+		p := int(float64(total-skipped) / float64(total) * 255)
+		if p < 8 {
+			p = 8
+		}
+		if p > 247 {
+			p = 247
+		}
+		skipProb = uint8(p)
+	}
+	WriteSkipProb(p0, true, skipProb)
+
+	// Partition-0 mode coding context. leftPredMode[j] is the last (right)
+	// column of per-sub-block I4 modes in the MB immediately to the left
+	// of the current MB (reset at the start of each MB row).
+	// upPredMode[mbx*4+i] is the bottom-row of I4 modes for the MB at
+	// column mbx, position i. Used as "above" context for subsequent MBs.
+	upPredMode := make([]int, s.frame.MBWidth*4)
+	for mby := 0; mby < s.frame.MBHeight; mby++ {
+		leftPredMode := [4]int{ModeI4DC, ModeI4DC, ModeI4DC, ModeI4DC}
+		for mbx := 0; mbx < s.frame.MBWidth; mbx++ {
+			mb := s.mbs[mby*s.frame.MBWidth+mbx]
+			// Emit skip bit first, as the decoder expects. Must use
+			// the same skipProb we wrote to the header.
+			if mb.skip {
+				p0.WriteBit(1, int(skipProb))
+			} else {
+				p0.WriteBit(0, int(skipProb))
+			}
+			if mb.isI16 {
+				WriteMBModes(p0, int(mb.yMode), int(mb.uvMode))
+				// I16 MBs propagate their Y mode as the context for all
+				// 4 edge positions for neighbor MBs.
+				fill := i16ToI4Context(int(mb.yMode))
+				for i := 0; i < 4; i++ {
+					upPredMode[mbx*4+i] = fill
+					leftPredMode[i] = fill
+				}
+			} else {
+				var above [4]int
+				for i := 0; i < 4; i++ {
+					above[i] = upPredMode[mbx*4+i]
+				}
+				left := leftPredMode
+				WriteMBModesBPred(p0, &mb.i4Modes, &above, &left, int(mb.uvMode))
+				for i := 0; i < 4; i++ {
+					upPredMode[mbx*4+i] = above[i]
+				}
+				leftPredMode = left
+			}
+		}
+	}
+
+	return p0.Finish()
 }
 
 // EncodeWebP wraps EncodeFrame in the RIFF/WEBP/VP8 container format.
@@ -230,10 +278,11 @@ func EncodeWebPContext(ctx context.Context, w io.Writer, img image.Image, opts E
 // partition 0 and must be emitted at the end.
 type mbDecision struct {
 	isI16   bool
-	skip    bool      // true if all quantized coefs are zero — token emission skipped
-	yMode   int       // I16 mode when isI16; ignored when B_PRED
-	i4Modes [4][4]int // I4 modes per sub-block when !isI16
-	uvMode  int
+	skip    bool  // true if all quantized coefs are zero — token emission skipped
+	yMode   uint8 // I16 mode when isI16; ignored when B_PRED
+	uvMode  uint8
+	i4Modes [4][4]uint8 // I4 modes per sub-block when !isI16
+	gain    int64       // what B_PRED saves over I16 when !isI16
 }
 
 // encState orchestrates frame encoding. It maintains source and
@@ -241,9 +290,16 @@ type mbDecision struct {
 // tokens, per-MB mode decisions, and the non-zero neighbor masks needed
 // to pick the right token-probability context.
 type encState struct {
-	opts  EncodeOptions
-	frame *Frame
-	quant Quantizer
+	opts    EncodeOptions
+	frame   *Frame
+	quant   Quantizer
+	minGain int64 // B_PRED is only used where it saves more than this
+
+	// The reconstruction of a macroblock replaces its source in the planes of
+	// frame. All that is read of the source of a macroblock that is done is its
+	// last luma row and column.
+	sourceAbove []byte
+	sourceLeft  [16]byte
 
 	reconY  []byte
 	reconCb []byte
@@ -262,12 +318,14 @@ type encState struct {
 
 func newEncState(frame *Frame, quant Quantizer, opts EncodeOptions) *encState {
 	return &encState{
-		opts:    opts,
-		frame:   frame,
-		quant:   quant,
-		reconY:  make([]byte, len(frame.Y)),
-		reconCb: make([]byte, len(frame.Cb)),
-		reconCr: make([]byte, len(frame.Cr)),
+		opts:        opts,
+		frame:       frame,
+		quant:       quant,
+		sourceAbove: make([]byte, frame.YStride),
+
+		reconY:  frame.Y,
+		reconCb: frame.Cb,
+		reconCr: frame.Cr,
 		p1:      NewBoolEncoder(),
 		mbs:     make([]mbDecision, frame.MBWidth*frame.MBHeight),
 		upNZ:    make([]uint8, frame.MBWidth),
@@ -286,7 +344,16 @@ func (s *encState) encodeAllMBs(ctx context.Context) error {
 		s.leftNZ = 0
 		s.leftNZY2 = 0
 		for mbx := 0; mbx < s.frame.MBWidth; mbx++ {
+			var right [16]byte
+			for j := range right {
+				right[j] = s.frame.Y[(mby*16+j)*s.frame.YStride+mbx*16+15]
+			}
+			bottom := [16]byte(s.frame.Y[(mby*16+15)*s.frame.YStride+mbx*16:])
+
 			s.encodeOneMB(mbx, mby)
+
+			s.sourceLeft = right
+			copy(s.sourceAbove[mbx*16:], bottom[:])
 		}
 	}
 	return nil
@@ -402,60 +469,55 @@ func (s *encState) encodeOneMB(mbx, mby int) {
 	// Pick UV mode (same for both I16 and B_PRED paths).
 	uvMode := s.pickUVMode(mbx, mby)
 
+	if s.opts.Method < 2 {
+		yMode := s.pickYMode(mbx, mby)
+		s.encodeI16MB(mbx, mby, yMode, uvMode)
+		return
+	}
+	if s.opts.Method == 2 && s.minGain == 0 { // later attempts have to choose
+		s.encodeBPredMB(mbx, mby, uvMode)
+		return
+	}
+
+	// bPenalty stands for the mode bits of B_PRED, a real extra cost that is
+	// not reflected in distortion.
+	qf := int64(s.quant.Y1[1])
+	bPenalty := qf * qf * 2
+
+	var yMode int
+	var gain int64
 	switch {
 	case s.opts.Method >= 5:
 		// Method 5+: both sides measured as actual reconstruction SSE
-		// (apples-to-apples). Adds only the mode-coding overhead
-		// penalty on the B_PRED side since that's a real extra bit
-		// cost not reflected in distortion.
-		yMode, i16Cost := s.bestI16RD(mbx, mby)
-		bCost := s.measureBPredDistortion(mbx, mby)
-		qf := int64(s.quant.Y1[1])
-		bPenalty := qf * qf * 2
-		if i16Cost <= bCost+bPenalty {
-			s.encodeI16MB(mbx, mby, yMode, uvMode)
-		} else {
-			s.encodeBPredMB(mbx, mby, uvMode)
-		}
-		return
+		// (apples-to-apples).
+		var i16Cost int64
+		yMode, i16Cost = s.bestI16RD(mbx, mby)
+		gain = i16Cost - s.measureBPredDistortion(mbx, mby) - bPenalty
 	case s.opts.Method == 4:
 		// Method 4: I16 side uses full reconstruction SSE; B_PRED
 		// side uses prediction SSE plus an expected-quantization-
 		// noise correction so both sides are compared in similar
 		// units. Faster than Method=5 because B_PRED distortion is
 		// estimated rather than fully measured.
-		yMode, i16Cost := s.bestI16RD(mbx, mby)
-		bSSE := s.estimateBPredSSE(mbx, mby)
-		qf := int64(s.quant.Y1[1])
+		var i16Cost int64
+		yMode, i16Cost = s.bestI16RD(mbx, mby)
 		quantNoise := 256 * qf * qf / 12
-		bPenalty := qf * qf * 2
-		if i16Cost <= bSSE+quantNoise+bPenalty {
-			s.encodeI16MB(mbx, mby, yMode, uvMode)
-		} else {
-			s.encodeBPredMB(mbx, mby, uvMode)
-		}
-		return
-	case s.opts.Method == 3:
+		gain = i16Cost - s.estimateBPredSSE(mbx, mby) - quantNoise - bPenalty
+	default:
 		// Method 3: same arbitration as Method=4 but with the faster
 		// prediction-only SSE heuristic on the I16 side. Good default
 		// quality/speed tradeoff.
-		yMode, i16SSE := s.bestI16(mbx, mby)
-		bSSE := s.estimateBPredSSE(mbx, mby)
-		qf := int64(s.quant.Y1[1])
-		bPenalty := qf * qf * 2
-		if i16SSE <= bSSE+bPenalty {
-			s.encodeI16MB(mbx, mby, yMode, uvMode)
-		} else {
-			s.encodeBPredMB(mbx, mby, uvMode)
-		}
-		return
-	case s.opts.Method == 2:
-		s.encodeBPredMB(mbx, mby, uvMode)
-		return
+		var i16SSE int64
+		yMode, i16SSE = s.bestI16(mbx, mby)
+		gain = i16SSE - s.estimateBPredSSE(mbx, mby) - bPenalty
 	}
 
-	yMode := s.pickYMode(mbx, mby)
-	s.encodeI16MB(mbx, mby, yMode, uvMode)
+	if gain <= s.minGain {
+		s.encodeI16MB(mbx, mby, yMode, uvMode)
+	} else {
+		s.encodeBPredMB(mbx, mby, uvMode)
+		s.mbs[mby*s.frame.MBWidth+mbx].gain = gain
+	}
 }
 
 // encodeI16MB performs the full I16 macroblock encode: predict,
@@ -572,7 +634,7 @@ func (s *encState) encodeI16MB(mbx, mby int, yMode, uvMode int) {
 		blocksAllZero4(&cbQ) && blocksAllZero4(&crQ)
 
 	s.mbs[mby*s.frame.MBWidth+mbx] = mbDecision{
-		isI16: true, skip: skip, yMode: yMode, uvMode: uvMode,
+		isI16: true, skip: skip, yMode: uint8(yMode), uvMode: uint8(uvMode),
 	}
 
 	if skip {
@@ -739,7 +801,7 @@ func (s *encState) encodeBPredMB(mbx, mby int, uvMode int) {
 	// Per-sub-block mode and non-zero tracking. Token emission is
 	// deferred until after the UV pass so we can decide skip over the
 	// entire MB's quantized coefficient set.
-	var modes [4][4]int
+	var modes [4][4]uint8
 	var yQ [16][16]int16
 
 	for sj := 0; sj < 4; sj++ {
@@ -777,7 +839,7 @@ func (s *encState) encodeBPredMB(mbx, mby int, uvMode int) {
 					bestPred = pred
 				}
 			}
-			modes[sj][si] = bestMode
+			modes[sj][si] = uint8(bestMode)
 
 			// Compute residual and run transform/quantize.
 			var res, coef, dq [16]int16
@@ -821,7 +883,7 @@ func (s *encState) encodeBPredMB(mbx, mby int, uvMode int) {
 	skip := blocksAllZero16(&yQ) && blocksAllZero4(&cbQ) && blocksAllZero4(&crQ)
 
 	s.mbs[mby*s.frame.MBWidth+mbx] = mbDecision{
-		isI16: false, skip: skip, i4Modes: modes, uvMode: uvMode,
+		isI16: false, skip: skip, i4Modes: modes, uvMode: uint8(uvMode),
 	}
 
 	// B_PRED MBs do NOT touch the Y2 non-zero context (nzY16). The
@@ -1078,7 +1140,6 @@ func (s *encState) bestI16RD(mbx, mby int) (int, int64) {
 		}
 	}
 
-
 	bestMode := ModeDC
 	bestCost := int64(-1)
 	for _, m := range []int{ModeDC, ModeVE, ModeHE, ModeTM} {
@@ -1311,9 +1372,14 @@ func (s *encState) i4NeighborsFromSource(mbx, mby, sbx, sby int) (tl byte, top [
 	} else if !hasLeft {
 		tl = 0x81
 	} else {
-		if sby > 0 || sbx > 0 {
+		switch {
+		case sby > 0 && sbx > 0:
 			tl = s.frame.Y[(y0-1)*s.frame.YStride+x0-1]
-		} else {
+		case sby > 0:
+			tl = s.sourceLeft[sby*4-1]
+		case sbx > 0:
+			tl = s.sourceAbove[x0-1]
+		default:
 			tl = s.reconY[(y0-1)*s.frame.YStride+x0-1]
 		}
 	}
@@ -1338,7 +1404,11 @@ func (s *encState) i4NeighborsFromSource(mbx, mby, sbx, sby int) (tl byte, top [
 			if xi >= s.frame.YStride || xi >= mbx*16+16 {
 				// overhang: use the MB-level top-right area
 				if mbx*16+16+i < (mbx+1)*16+16 && y0 > 0 && mbx < s.frame.MBWidth-1 {
-					top[4+i] = s.reconY[(y0-1)*s.frame.YStride+mbx*16+16+i]
+					if sby == 0 {
+						top[4+i] = s.reconY[(y0-1)*s.frame.YStride+mbx*16+16+i]
+					} else {
+						top[4+i] = 0 // the macroblock to the right is still to come
+					}
 				} else {
 					// replicate last top pixel
 					top[4+i] = top[3]

@@ -6,7 +6,10 @@ import (
     //------------------------------
     "bytes"
     "context"
+    "errors"
+    "io"
     "reflect"
+    "slices"
     //------------------------------
     //imaging
     //------------------------------
@@ -627,7 +630,7 @@ func TestWriteFrames(t *testing.T) {
         },
     }{
         
-        buffer, alpha, err := writeFrames(context.Background(), tt.ani, nil)
+        parts, alpha, err := writeFrames(context.Background(), tt.ani, nil)
         if err != nil {
             t.Errorf("test %v: unexpected error %v", id, err)
             continue
@@ -637,9 +640,9 @@ func TestWriteFrames(t *testing.T) {
             t.Errorf("test %v: expected alpha as %v got %v", id, tt.expectedAlpha, alpha)
             continue
         }
-        
-        if !bytes.Equal(buffer.Bytes(), tt.expectedBits) {
-            t.Errorf("test %d: buffer mismatch expected: %v got: %v\n", id, tt.expectedBits, buffer.Bytes())
+
+        if got := bytes.Join(parts, nil); !bytes.Equal(got, tt.expectedBits) {
+            t.Errorf("test %d: buffer mismatch expected: %v got: %v\n", id, tt.expectedBits, got)
             continue
         }
     }
@@ -689,7 +692,7 @@ func TestWriteBitStreamHeader(t *testing.T) {
             BitBufferSize: 0,
         }
 
-        writeBitStreamHeader(writer, tt.bounds, tt.hasAlpha)
+        writeBitStreamHeader(writer, tt.bounds.Dx(), tt.bounds.Dy(), tt.hasAlpha)
 
         if !bytes.Equal(buffer.Bytes(), tt.expectedBits) {
             t.Errorf("test %d: buffer mismatch expected: %v got: %v\n", id, tt.expectedBits, buffer.Bytes())
@@ -716,7 +719,7 @@ func TestWritBitStreamErrors(t *testing.T) {
             "invalid image size",
         },
     }{
-        _, _, err := writeBitStream(tt.img, 0, 0)
+        _, _, err := writeBitStream(context.Background(), tt.img, 0, 0)
         if err == nil {
             t.Errorf("test %v: expected error %v got nil", id, tt.expectedMsg)
             continue
@@ -794,7 +797,7 @@ func TestWriteBitStream(t *testing.T) {
             },
         },
     }{
-        b, alpha, err := writeBitStream(tt.img, 0, 0)
+        b, alpha, err := writeBitStream(context.Background(), tt.img, 0, 0)
         if err != nil {
             t.Errorf("test %v: unexpected error %v", id, err)
             continue
@@ -814,6 +817,17 @@ func TestWriteBitStream(t *testing.T) {
     }
 }
 
+// writeBitStreamData writes all that follows the header of a bit stream.
+func writeBitStreamData(w *bitWriter, img image.Image, colorCacheBits int, transforms [4]bool) error {
+    pixels, _ := flatten(img)
+    pixels, width, err := writeTransforms(context.Background(), w, pixels, img.Bounds().Dx(), img.Bounds().Dy(), colorCacheBits, defaultPredictBits, transforms)
+    if err != nil {
+        return err
+    }
+    writeImageData(w, pixels, width, true, colorCacheBits)
+    return nil
+}
+
 func TestWriteBitStreamDataErrors(t *testing.T) {
     imgpal := image.NewNRGBA(image.Rect(0, 0, 257, 1))
     for i := 0; i < 257; i++ {
@@ -831,11 +845,6 @@ func TestWriteBitStreamDataErrors(t *testing.T) {
         expectedMsg string
     }{
         {
-            image.NewRGBA(image.Rectangle{}),
-            [4]bool{ false, false, false, false, },
-            "unsupported image format",
-        },
-        {
             imgpal,
             [4]bool{ false, false, false, true, },
             "palette exceeds 256 colors",
@@ -844,7 +853,7 @@ func TestWriteBitStreamDataErrors(t *testing.T) {
         b := &bytes.Buffer{}
         s := &bitWriter{Buffer: b}
 
-        err := writeBitStreamData(s, tt.img, 0, 0, 4, tt.transforms)
+        err := writeBitStreamData(s, tt.img, 0, tt.transforms)
         if err == nil {
             t.Errorf("test %v: expected error %v got nil", id, tt.expectedMsg)
             continue
@@ -1205,7 +1214,7 @@ func TestWriteBitStreamData(t *testing.T) {
         b := &bytes.Buffer{}
         s := &bitWriter{Buffer: b}
 
-        err := writeBitStreamData(s, img, tt.colorCacheBits, 0, 4, tt.transforms)
+        err := writeBitStreamData(s, img, tt.colorCacheBits, tt.transforms)
         if err != nil {
             t.Fatalf("test %v: writeBitStreamData returned error: %v", id, err)
         }
@@ -1303,7 +1312,7 @@ func TestWriteImageData(t *testing.T) {
             BitBufferSize: 0,
         }
 
-        writeImageData(writer, tt.inputPixels, tt.width, tt.height, tt.isRecursive, tt.colorCacheBits)
+        writeImageData(writer, packPixels(tt.inputPixels), tt.width, tt.isRecursive, tt.colorCacheBits)
 
         if !bytes.Equal(buffer.Bytes(), tt.expectedBits) {
             t.Errorf("test %d: buffer mismatch\nexpected: %v got: %v", id, tt.expectedBits, buffer.Bytes())
@@ -1312,50 +1321,51 @@ func TestWriteImageData(t *testing.T) {
     }
 }
 
-func TestEncodeImageData(t *testing.T) {
+func TestFindCopies(t *testing.T) {
+    a, b, c, d := uint32(1), uint32(2), uint32(3), uint32(4)
+
     for id, tt := range []struct {
-        inputPixels     []color.NRGBA
-        width           int
-        height          int
-        colorCacheBits  int
-        expectedEncoded []int
+        pixels      []uint32
+        width       int
+        expected    []copyRun
     }{
-        {   //cached encoding
-            inputPixels: []color.NRGBA{
-                {R: 100, G: 50, B: 150, A: 255},
-                {R: 200, G: 100, B: 50, A: 255},
-                {R: 100, G: 50, B: 150, A: 255}, // Same as the first pixel
-            },
-            width: 3,
-            height: 1,
-            colorCacheBits: 2,
-            expectedEncoded: []int{
-                50, 100, 150, 255, // First pixel
-                100, 200, 50, 255, // Second pixel
-                256 + 24 + 3,       // Cached first pixel (hash index 0)
-            },
+        {   // nothing repeats
+            pixels: []uint32{a, b, c, d},
+            width: 4,
+            expected: []copyRun{{literals: 4}},
         },
-        {   //full RGBA encoding
-            inputPixels: []color.NRGBA{
-                {R: 100, G: 50, B: 150, A: 255},
-                {R: 200, G: 100, B: 50, A: 255},
-                {R: 100, G: 50, B: 150, A: 255}, // Same as the first pixel
-            },
-            width: 3,
-            height: 1,
-            colorCacheBits: 0,
-            expectedEncoded: []int{
-                50, 100, 150, 255,
-                100, 200, 50, 255, 
-                50, 100, 150, 255,  
+        {   // two pixels are not worth a copy
+            pixels: []uint32{a, b, c, a, b},
+            width: 5,
+            expected: []copyRun{{literals: 5}},
+        },
+        {   // the row above has distance code 1
+            pixels: []uint32{a, b, c, d, a, b, c, d},
+            width: 4,
+            expected: []copyRun{{literals: 4, length: 4, distance: 1}, {}},
+        },
+        {   // a copy may overlap itself; the pixel to the left has code 2
+            pixels: []uint32{a, a, a, a, a, a, b},
+            width: 7,
+            expected: []copyRun{{literals: 1, length: 5, distance: 2}, {literals: 1}},
+        },
+        {   // the longest of several matches wins
+            pixels: []uint32{a, b, c, d, d, a, b, c, a, a, b, c, d, d, b},
+            width: 100,
+            expected: []copyRun{
+                {literals: 5, length: 3, distance: 40},
+                {literals: 1, length: 5, distance: 9 + 120},
+                {literals: 1},
             },
         },
     } {
-        encoded := encodeImageData(tt.inputPixels, tt.width, tt.height, tt.colorCacheBits, getLZ77Scratch(len(tt.inputPixels)))
+        chunks, err := findCopies(context.Background(), tt.pixels, tt.width)
+        if err != nil {
+            t.Fatalf("test %d: unexpected error %v", id, err)
+        }
 
-        if !reflect.DeepEqual(encoded, tt.expectedEncoded) {
-            t.Errorf("test %d: encoded data mismatch\nexpected: %+v\n     got: %+v", id, tt.expectedEncoded, encoded)
-            continue
+        if copies := slices.Concat(chunks...); !reflect.DeepEqual(copies, tt.expected) {
+            t.Errorf("test %d: copies mismatch\nexpected: %+v\n     got: %+v", id, tt.expected, copies)
         }
     }
 }
@@ -1534,7 +1544,7 @@ func TestHash(t *testing.T) {
     }
 
     for id, tt := range tests {
-        result := hash(tt.c, tt.shifts)
+        result := hash(packPixels([]color.NRGBA{tt.c})[0], tt.shifts)
         if result != tt.expected {
             t.Errorf("test %v: expected hash as %v got %v", id, tt.expected, result)
         }
@@ -1542,76 +1552,76 @@ func TestHash(t *testing.T) {
 }
 
 func TestComputeHistograms(t *testing.T) {
+    pixels := packPixels([]color.NRGBA{
+        {R: 0x01, G: 0xff, B: 0x00, A: 0xff},
+        {R: 0xff, G: 0x00, B: 0x00, A: 0xff},
+        {R: 0x01, G: 0x01, B: 0xff, A: 0xff},
+    })
+    twice := append(append([]uint32{}, pixels...), pixels...)
+
     for id, tt := range []struct {
-        pixels         []int
+        pixels         []uint32
+        copies         []copyRun
         colorCacheBits int
         expectedSizes  []int
         expectedCounts []map[int]int
     }{
         {
-            pixels: []int{
-                0xff, 0x01, 0x00, 0xff,
-                0x00, 0xff, 0x00, 0xff,
-                0x01, 0x01, 0xff, 0xff,
-            },
+            pixels:         pixels,
+            copies:         []copyRun{{literals: 3}},
             colorCacheBits: 0,
             expectedSizes:  []int{256 + 24, 256, 256, 256, 40},
             expectedCounts: []map[int]int{
-                {0: 1, 1: 1, 255: 1}, // histos[0]
-                {0: 0, 1: 2, 255: 1}, // histos[1]
-                {0: 2, 1: 0, 255: 1}, // histos[2]
-                {0: 0, 1: 0, 255: 3}, // histos[3]
-                {},                   // histos[4] (unused in this case)
+                {0: 1, 1: 1, 255: 1},
+                {0: 0, 1: 2, 255: 1},
+                {0: 2, 1: 0, 255: 1},
+                {0: 0, 1: 0, 255: 3},
+                {},
             },
         },
-        {
-            pixels: []int{
-                0xff, 0x01, 0x00, 0xff, 
-                0x00, 0xff, 0x00, 0xff,
-                0x01, 0x01, 0xff, 0xff,
+        {   // pixels in the color cache count as its entries
+            pixels:         twice,
+            copies:         []copyRun{{literals: 6}},
+            colorCacheBits: 10,
+            expectedSizes:  []int{256 + 24 + (1 << 10), 256, 256, 256, 40},
+            expectedCounts: []map[int]int{
+                {
+                    0: 1, 1: 1, 255: 1,
+                    256 + 24 + int(hash(pixels[0], 10)): 1,
+                    256 + 24 + int(hash(pixels[1], 10)): 1,
+                    256 + 24 + int(hash(pixels[2], 10)): 1,
+                },
+                {0: 0, 1: 2, 255: 1},
+                {0: 2, 1: 0, 255: 1},
+                {0: 0, 1: 0, 255: 3},
+                {},
             },
+        },
+        {   // a copy counts as its length and distance prefixes
+            pixels:         twice,
+            copies:         []copyRun{{literals: 3, length: 3, distance: 5}, {}},
             colorCacheBits: 4,
             expectedSizes:  []int{256 + 24 + (1 << 4), 256, 256, 256, 40},
             expectedCounts: []map[int]int{
-                {0: 1, 1: 1, 255: 1}, // histos[0]
-                {0: 0, 1: 2, 255: 1}, // histos[1]
-                {0: 2, 1: 0, 255: 1}, // histos[2]
-                {0: 0, 1: 0, 255: 3}, // histos[3]
-                {},                   // histos[4] (unused in this case)
-            },
-        },
-        {
-            pixels: []int{
-                0x104, 0x01, 0x02, 0x03, // over 256
-                0xff, 0x01, 0x00, 0xff, 
-                0x00, 0xff, 0x00, 0xff,
-                0x01, 0x01, 0xff, 0xff,
-            },
-            colorCacheBits: 4,
-            expectedSizes:  []int{256 + 24 + (1 << 4), 256, 256, 256, 40},
-            expectedCounts: []map[int]int{
-                {0: 1, 1: 1, 255: 1}, // histos[0]
-                {0: 0, 1: 2, 255: 1}, // histos[1]
-                {0: 2, 1: 0, 255: 1}, // histos[2]
-                {0: 0, 1: 0, 255: 3}, // histos[3]
-                {2: 1},               // histos[4] (unused in this case)
+                {0: 1, 1: 1, 255: 1, 256 + 2: 1},
+                {0: 0, 1: 2, 255: 1},
+                {0: 2, 1: 0, 255: 1},
+                {0: 0, 1: 0, 255: 3},
+                {4: 1},
             },
         },
     }{
-        histos := computeHistograms(tt.pixels, tt.colorCacheBits)
+        histos := computeHistograms(tt.pixels, [][]copyRun{tt.copies}, tt.colorCacheBits)
 
         for i, histo := range histos {
             if len(histo) != tt.expectedSizes[i] {
                 t.Errorf("test %d: histos[%d] size mismatch\nexpected: %d\ngot: %d", id, i, tt.expectedSizes[i], len(histo))
                 continue
             }
-        }
 
-        for histoIdx, expectedCounts := range tt.expectedCounts {
-            for value, expectedCount := range expectedCounts {
-                if histos[histoIdx][value] != expectedCount {
-                    t.Errorf("test %d: histos[%d][%d] count mismatch\nexpected: %d\ngot: %d", id, histoIdx, value, expectedCount, histos[histoIdx][value])
-                    continue
+            for value, count := range histo {
+                if count != tt.expectedCounts[i][value] {
+                    t.Errorf("test %d: histos[%d][%d] count mismatch\nexpected: %d\ngot: %d", id, i, value, tt.expectedCounts[i][value], count)
                 }
             }
         }
@@ -1619,80 +1629,32 @@ func TestComputeHistograms(t *testing.T) {
 }
 
 func TestFlatten(t *testing.T) {
+    withAlpha := generateTestImageNRGBA(16, 16, 64, true).(*image.NRGBA)
+    gray := image.NewGray(image.Rect(-3, 5, 10, 12))
+    for i := range gray.Pix {
+        gray.Pix[i] = uint8(i * 7)
+    }
+
     for id, tt := range []struct {
-        width       int
-        height      int
-        brightness  float64
-        hasAlpha    bool
-        expectError bool
-        expectedErrorMsg string
+        img             image.Image
+        expectedOpaque  bool
     }{
-        // Valid NRGBA image with alpha
-        {
-            width:       16,
-            height:      16,
-            brightness:  64,
-            hasAlpha:    true,
-            expectError: false,
-            expectedErrorMsg: "",
-        },
-        // Valid NRGBA image without alpha
-        {
-            width:       16,
-            height:      16,
-            brightness:  64,
-            hasAlpha:    false,
-            expectError: false,
-            expectedErrorMsg: "",
-        },
-        // Unsupported image format
-        {
-            width:       16,
-            height:      16,
-            brightness:  64,
-            hasAlpha:    true,
-            expectError: true, // Will convert to an unsupported format
-            expectedErrorMsg: "unsupported image format",
-        },
+        {withAlpha, false},
+        {generateTestImageNRGBA(16, 16, 64, false), true},
+        {withAlpha.SubImage(image.Rect(3, 2, 9, 11)), false},
+        {gray, true},
     }{
-        img := generateTestImageNRGBA(tt.width, tt.height, tt.brightness, tt.hasAlpha)
+        pixels, opaque := flatten(tt.img)
 
-        var testImage image.Image = img
-        if tt.expectError {
-            testImage = image.NewGray(img.Bounds())
+        if opaque != tt.expectedOpaque {
+            t.Errorf("test %d: expected opaque %v got %v", id, tt.expectedOpaque, opaque)
         }
 
-        pixels, err := flatten(testImage)
-
-        if tt.expectError {
-            if err == nil {
-                t.Errorf("test %d: expected error but got nil", id)
-                continue
-            }
-            
-            if err.Error() != tt.expectedErrorMsg {
-                t.Errorf("test %d: expected error %v got %v", id, tt.expectedErrorMsg, err)
-                continue
-            }
-
-            continue
-        }
-
-        if err != nil {
-            t.Errorf("test %d: unexpected error: %v", id, err)
-            continue
-        }
-
-        for y := 0; y < tt.height; y++ {
-            for x := 0; x < tt.width; x++ {
-                index := y*tt.width + x
-                expected := img.At(x, y).(color.NRGBA)
-                actual := pixels[index]
-
-                if expected != actual {
-                    t.Errorf("test %d: pixel mismatch at (%d, %d): expected %+v, got %+v", id, x, y, expected, actual)
-                    continue
-                }
+        b := tt.img.Bounds()
+        for i, actual := range unpackPixels(pixels) {
+            x, y := b.Min.X + i % b.Dx(), b.Min.Y + i / b.Dx()
+            if expected := color.NRGBAModel.Convert(tt.img.At(x, y)); expected != actual {
+                t.Fatalf("test %d: pixel mismatch at (%d, %d): expected %+v, got %+v", id, x, y, expected, actual)
             }
         }
     }
@@ -1739,6 +1701,49 @@ func TestEncodeAllFrameOffsetErrors(t *testing.T) {
         if err.Error() != tt.expectedMsg {
             t.Errorf("test %v: expected error %v got %v", id, tt.expectedMsg, err)
             continue
+        }
+    }
+}
+
+type failingWriter struct{ left int }
+
+func (f *failingWriter) Write(p []byte) (int, error) {
+    if f.left -= len(p); f.left < 0 {
+        return 0, errors.New("disk full")
+    }
+    return len(p), nil
+}
+
+// A caller who is told that all went well deletes the original, so a file that
+// could not be written completely has to be reported, wherever it broke off.
+func TestWriteErrorsAreReturned_fb20261226a(t *testing.T) {
+    opaque, translucent := generateTestImageNRGBA(24, 24, 1, false), generateTestImageNRGBA(24, 24, 1, true)
+    ani := &Animation{
+        Images:    []image.Image{opaque, translucent},
+        Durations: []uint{100, 100},
+        Disposals: []uint{0, 0},
+    }
+    meta := []byte("metadata")
+
+    for name, encode := range map[string]func(w io.Writer) error{
+        "lossless":          func(w io.Writer) error { return Encode(w, opaque, nil) },
+        "lossless metadata": func(w io.Writer) error { return Encode(w, opaque, &Options{ICCProfile: meta, EXIF: meta, XMP: meta}) },
+        "lossy":             func(w io.Writer) error { return Encode(w, opaque, &Options{Lossy: true}) },
+        "lossy metadata":    func(w io.Writer) error { return Encode(w, opaque, &Options{Lossy: true, ICCProfile: meta, EXIF: meta, XMP: meta}) },
+        "lossy alpha":       func(w io.Writer) error { return Encode(w, translucent, &Options{Lossy: true}) },
+        "animation":         func(w io.Writer) error { return EncodeAll(w, ani, nil) },
+        "lossy animation":   func(w io.Writer) error { return EncodeAll(w, ani, &Options{Lossy: true}) },
+    } {
+        whole := &bytes.Buffer{}
+        if err := encode(whole); err != nil {
+            t.Fatalf("%s: unexpected error %v", name, err)
+        }
+
+        for size := 0; size < whole.Len(); size++ {
+            if err := encode(&failingWriter{left: size}); err == nil {
+                t.Errorf("%s: no error although only %d of %d bytes could be written", name, size, whole.Len())
+                break
+            }
         }
     }
 }

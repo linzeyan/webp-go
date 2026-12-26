@@ -2,6 +2,7 @@ package vp8enc
 
 import (
 	"bytes"
+	"context"
 	"image"
 	"image/color"
 	"testing"
@@ -144,5 +145,43 @@ func TestEncodeFrameRejectsInvalid(t *testing.T) {
 	// Nil image.
 	if err := EncodeFrame(new(bytes.Buffer), nil, EncodeOptions{}); err == nil {
 		t.Error("expected error for nil image")
+	}
+}
+
+// The modes of a B_PRED macroblock take so many bits that those of a detailed
+// picture of more than about 20 megapixels do not fit in the first partition:
+// methods 2 and 3 refused the photos of an ordinary camera. The picture and the
+// limit are both 1/64 of that here.
+func TestLargeDetailedPictureIsEncoded_fb20261226c(t *testing.T) {
+	const width, height, limit = 512, 576, maxFirstPartition / 64
+	img := image.NewGray(image.Rect(0, 0, width, height))
+	seed := uint32(1)
+	for y := 0; y < height; y += 4 {
+		for x := 0; x < width; x += 4 {
+			seed = seed*1664525 + 1013904223
+			for i := 0; i < 16; i++ {
+				img.Pix[(y+i/4)*width+x+i%4] = byte(seed >> 24)
+			}
+		}
+	}
+
+	for _, method := range []int{2, 3} {
+		opts := EncodeOptions{Quality: 75, Method: method}
+		first, _, err := encodePartitions(context.Background(), img, qualityToQI(75), opts, maxFirstPartition)
+		if err != nil {
+			t.Fatalf("method %d: %v", method, err)
+		}
+		if len(first) < limit {
+			t.Fatalf("method %d: the modes fit at once, in %d bytes", method, len(first))
+		}
+
+		// B_PRED is still used where it saves most.
+		first, _, err = encodePartitions(context.Background(), img, qualityToQI(75), opts, limit)
+		if err != nil {
+			t.Fatalf("method %d: %v", method, err)
+		}
+		if len(first) >= limit || len(first) < limit/2 {
+			t.Errorf("method %d: the modes take %d bytes of %d", method, len(first), limit)
+		}
 	}
 }

@@ -5,6 +5,9 @@ import (
     //general
     //------------------------------
     "bytes"
+    "image"
+    "math"
+    "math/rand"
     //------------------------------
     //testing
     //------------------------------
@@ -333,5 +336,48 @@ func TestWritehuffmanCodes(t *testing.T) {
         if writer.BitBufferSize != tt.expectedBufSize {
             t.Errorf("test %d: bit buffer size mismatch\nexpected: %d\n     got: %d\n", id, tt.expectedBufSize, writer.BitBufferSize)
         }
+    }
+}
+
+// Counts that grow like the Fibonacci numbers give the deepest tree there is.
+// Codes of more than 15 bits cannot be written: the file came out unreadable.
+func TestHuffmanCodesStayWithinTheirDepth_fb20261226b(t *testing.T) {
+    for symbols := 2; symbols <= 30; symbols++ {
+        histo := make([]int, symbols)
+        for i, a, b := 0, 1, 1; i < symbols; i, a, b = i + 1, b, a + b {
+            histo[i] = a
+        }
+
+        for _, maxDepth := range []int{7, 15} {
+            space := 0
+            for symbol, c := range buildhuffmanCodes(histo, maxDepth) {
+                if c.Depth < 1 || c.Depth > maxDepth {
+                    t.Fatalf("%d symbols: symbol %d has a code of %d bits, at most %d fit", symbols, symbol, c.Depth, maxDepth)
+                }
+                space += 1 << (maxDepth - c.Depth)
+            }
+            if space != 1 << maxDepth {
+                t.Fatalf("%d symbols, depth %d: the codes are not complete", symbols, maxDepth)
+            }
+        }
+    }
+}
+
+// The same in a whole file, with a green channel in which each value is about
+// 0.57 times as frequent as the one before.
+func TestLosslessFileWithSkewedColorsCanBeRead_fb20261226b(t *testing.T) {
+    for _, seed := range []int64{5, 8, 9, 11, 32} {
+        r := rand.New(rand.NewSource(seed))
+        img := image.NewNRGBA(image.Rect(0, 0, 200, 80))
+        for i := 0; i < len(img.Pix); i += 4 {
+            g := math.Log(1 - r.Float64()) / math.Log(0.568)
+            img.Pix[i], img.Pix[i + 1], img.Pix[i + 2], img.Pix[i + 3] = uint8(r.Intn(256)), uint8(min(g, 17)), uint8(r.Intn(256)), 255
+        }
+
+        var file bytes.Buffer
+        if err := Encode(&file, img, nil); err != nil {
+            t.Fatal(err)
+        }
+        assertSamePixels(t, img, decodeNRGBA(t, file.Bytes()))
     }
 }

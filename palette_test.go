@@ -81,7 +81,7 @@ func TestAutoPaletteSkippedForFullColor(t *testing.T) {
             orig.SetNRGBA(x, y, color.NRGBA{uint8(x * 4), uint8(y * 4), uint8(x*4 ^ y*4), 255})
         }
     }
-    if hasFewColors(orig) {
+    if pixels, _ := flatten(orig); hasFewColors(pixels) {
         t.Fatal("test image unexpectedly has <= 256 colors")
     }
 

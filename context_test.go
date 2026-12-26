@@ -126,3 +126,21 @@ func TestEncodeContextBackgroundMatchesEncode(t *testing.T) {
         })
     }
 }
+
+// TestEncodeContextLosslessCancelMidStream proves that a lossless encode, which
+// takes seconds for a large image, stops after the entry guard as well.
+func TestEncodeContextLosslessCancelMidStream(t *testing.T) {
+    img := generateTestImageNRGBA(16, 16, 1.0, false)
+    for _, o := range []*Options{nil, {Method: 1}, {NearLossless: 2}} {
+        var polls int64
+        ctx := cancelAfterFirstPoll{Context: context.Background(), polls: &polls}
+
+        var buf bytes.Buffer
+        if err := EncodeContext(ctx, &buf, img, o); err != context.Canceled {
+            t.Fatalf("%+v: EncodeContext err = %v, want context.Canceled", o, err)
+        }
+        if buf.Len() != 0 {
+            t.Errorf("%+v: %d bytes written after the cancellation", o, buf.Len())
+        }
+    }
+}

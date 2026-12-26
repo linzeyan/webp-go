@@ -5,17 +5,18 @@ import (
     //general
     //------------------------------
     "io"
+    "bufio"
     "bytes"
     "context"
+    "math/bits"
     "runtime"
+    "slices"
     "sync"
     "encoding/binary"
     //------------------------------
     //imaging
     //------------------------------
     "image"
-    "image/draw"
-    "image/color"
     //------------------------------
     //errors
     //------------------------------
@@ -107,10 +108,8 @@ func Encode(w io.Writer, img image.Image, o *Options) error {
 }
 
 // EncodeContext behaves like Encode but aborts early, returning ctx.Err(),
-// when ctx is cancelled. Cancellation is checked before encoding starts; a
-// lossy single-image encode is additionally polled between macroblock rows.
-// A lossless single-image encode runs to completion once started (it is fast;
-// guard against oversized inputs with an explicit size limit instead).
+// when ctx is cancelled. Cancellation is checked before encoding starts, and
+// again every few rows of the image.
 func EncodeContext(ctx context.Context, w io.Writer, img image.Image, o *Options) error {
     if err := ctx.Err(); err != nil {
         return err
@@ -119,39 +118,52 @@ func EncodeContext(ctx context.Context, w io.Writer, img image.Image, o *Options
         return encodeLossy(ctx, w, img, o)
     }
 
-    stream, hasAlpha, err := writeBitStream(img, losslessEffort(o), nearLosslessLevel(o))
+    stream, hasAlpha, err := writeBitStream(ctx, img, losslessEffort(o), nearLosslessLevel(o))
     if err != nil {
         return err
     }
 
     meta := optionsMetadata(o)
-    buf := &bytes.Buffer{}
 
     // Chunk order per the WebP container spec: VP8X, ICCP, VP8L, EXIF, XMP.
+    var parts [][]byte
     if (o != nil && o.UseExtendedFormat) || meta.has() {
-        writeChunkVP8X(buf, img.Bounds(), hasAlpha, false, meta)
+        parts = appendChunkVP8X(parts, img.Bounds(), hasAlpha, false, meta)
     }
-    writeMetaChunk(buf, "ICCP", meta.icc)
+    parts = appendMetaChunk(parts, "ICCP", meta.icc)
+    parts = appendChunk(parts, "VP8L", stream.Bytes())
+    parts = appendMetaChunk(parts, "EXIF", meta.exif)
+    parts = appendMetaChunk(parts, "XMP ", meta.xmp)
 
-    buf.Write([]byte("VP8L"))
-    binary.Write(buf, binary.LittleEndian, uint32(stream.Len()))
-    buf.Write(stream.Bytes())
-    // RIFF requires even-padded chunk data. The VP8L chunk only needs a pad
-    // byte when EXIF/XMP chunks follow it; without trailing metadata the
-    // output stays byte-for-byte identical to prior releases.
-    if (len(meta.exif) > 0 || len(meta.xmp) > 0) && stream.Len()&1 == 1 {
-        buf.WriteByte(0)
+    return writeFile(w, parts)
+}
+
+// writeFile writes the RIFF header and the chunks of a WebP file.
+func writeFile(w io.Writer, parts [][]byte) error {
+    size := 4
+    for _, p := range parts {
+        size += len(p)
     }
-    writeMetaChunk(buf, "EXIF", meta.exif)
-    writeMetaChunk(buf, "XMP ", meta.xmp)
 
-    w.Write([]byte("RIFF"))
-    binary.Write(w, binary.LittleEndian, uint32(4 + buf.Len()))
+    // bufio keeps the first error and returns it from Flush.
+    b := bufio.NewWriter(w)
+    b.WriteString("RIFF")
+    binary.Write(b, binary.LittleEndian, uint32(size))
+    b.WriteString("WEBP")
+    for _, p := range parts {
+        b.Write(p)
+    }
+    return b.Flush()
+}
 
-    w.Write([]byte("WEBP"))
-    w.Write(buf.Bytes())
-
-    return nil
+// appendChunk appends a RIFF chunk, padded to an even length.
+func appendChunk(parts [][]byte, fourCC string, payload []byte) [][]byte {
+    header := binary.LittleEndian.AppendUint32([]byte(fourCC), uint32(len(payload)))
+    parts = append(parts, header, payload)
+    if len(payload)&1 == 1 {
+        parts = append(parts, []byte{0})
+    }
+    return parts
 }
 
 // encodeLossy produces a VP8-coded .webp file. When the source image has
@@ -191,91 +203,50 @@ func encodeLossy(ctx context.Context, w io.Writer, img image.Image, o *Options) 
         return err
     }
 
-    inner := &bytes.Buffer{}
-    writeChunkVP8X(inner, img.Bounds(), alpha != nil, false, meta)
-    writeMetaChunk(inner, "ICCP", meta.icc)
+    parts := appendChunkVP8X(nil, img.Bounds(), alpha != nil, false, meta)
+    parts = appendMetaChunk(parts, "ICCP", meta.icc)
     if alpha != nil {
-        writeChunkALPH(inner, img.Bounds(), alpha)
+        payload, err := alphaPayload(ctx, alpha, img.Bounds().Dx(), img.Bounds().Dy())
+        if err != nil {
+            return err
+        }
+        parts = appendChunk(parts, "ALPH", payload)
     }
-    writeChunkVP8(inner, vp8buf.Bytes())
-    writeMetaChunk(inner, "EXIF", meta.exif)
-    writeMetaChunk(inner, "XMP ", meta.xmp)
+    parts = appendChunk(parts, "VP8 ", vp8buf.Bytes())
+    parts = appendMetaChunk(parts, "EXIF", meta.exif)
+    parts = appendMetaChunk(parts, "XMP ", meta.xmp)
 
-    w.Write([]byte("RIFF"))
-    binary.Write(w, binary.LittleEndian, uint32(4+inner.Len()))
-    w.Write([]byte("WEBP"))
-    w.Write(inner.Bytes())
-    return nil
+    return writeFile(w, parts)
 }
 
-// writeChunkVP8 emits a VP8 sub-chunk with even-length padding.
-func writeChunkVP8(buf *bytes.Buffer, payload []byte) {
-    buf.Write([]byte("VP8 "))
-    binary.Write(buf, binary.LittleEndian, uint32(len(payload)))
-    buf.Write(payload)
-    if len(payload)&1 == 1 {
-        buf.WriteByte(0)
-    }
-}
-
-// writeChunkALPH emits an ALPH sub-chunk. When VP8L-compressed alpha is
-// smaller than raw, we use method=1 (VP8L with alpha stored in the
-// green channel); otherwise method=0 (raw alpha plane). Filter and
-// preprocessing are always 0 in the current implementation.
+// alphaPayload returns the payload of an ALPH chunk: a header byte and the
+// alpha plane, VP8L-compressed (method 1) when that is smaller than raw
+// (method 0). Filter and preprocessing are always 0 in the current
+// implementation.
 //
 // Header byte layout is RRMMFFCC where CC is compression method, FF is
 // filter, MM is preprocessing, RR is reserved (must be 0).
-func writeChunkALPH(buf *bytes.Buffer, bounds image.Rectangle, alpha []byte) {
-    body, method := encodeAlphaPayload(alpha, bounds.Dx(), bounds.Dy())
-    payloadLen := 1 + len(body)
-    buf.Write([]byte("ALPH"))
-    binary.Write(buf, binary.LittleEndian, uint32(payloadLen))
-    buf.WriteByte(byte(method))
-    buf.Write(body)
-    if payloadLen&1 == 1 {
-        buf.WriteByte(0)
-    }
-}
-
-// encodeAlphaPayload returns the alpha-plane bytes to embed in an ALPH
-// chunk along with the compression-method value (0 or 1) to put in the
-// header byte. Tries VP8L first; falls back to raw if it's not smaller.
-func encodeAlphaPayload(alpha []byte, w, h int) ([]byte, int) {
-    compressed, err := encodeAlphaVP8L(alpha, w, h)
-    if err == nil && len(compressed) < len(alpha) {
-        return compressed, 1
-    }
-    return alpha, 0
-}
-
-// encodeAlphaVP8L produces a VP8L-compressed alpha plane suitable for
-// embedding in an ALPH chunk with compression method 1. The plane is
-// encoded as a synthetic NRGBA image whose green channel carries the
-// alpha values; the decoder reads only the green channel out of the
-// VP8L sub-image.
 //
-// The 5-byte VP8L header (magic + dimensions + alpha flag + version) is
-// stripped from the output because the ALPH decoder synthesizes that
-// header from the VP8X-level dimensions.
-func encodeAlphaVP8L(alpha []byte, w, h int) ([]byte, error) {
-    img := image.NewNRGBA(image.Rect(0, 0, w, h))
-    for y := 0; y < h; y++ {
-        for x := 0; x < w; x++ {
-            img.Pix[(y*w+x)*4+1] = alpha[y*w+x] // green = alpha
-            img.Pix[(y*w+x)*4+3] = 0xff         // fully opaque
-        }
+// The compressed plane is an image whose green channel carries the alpha
+// values, without the 5-byte VP8L header (magic + dimensions + alpha flag +
+// version): the ALPH decoder synthesizes it from the VP8X-level dimensions.
+func alphaPayload(ctx context.Context, alpha []byte, w, h int) ([]byte, error) {
+    pixels := make([]uint32, len(alpha))
+    for i, a := range alpha {
+        pixels[i] = opaqueBlack | uint32(a) << 8
     }
-    stream, _, err := writeBitStream(img, 0, 0)
+
+    stream, err := encodePixels(ctx, pixels, w, h, true, defaultTransforms, 0, 0)
     if err != nil {
         return nil, err
     }
-    b := stream.Bytes()
-    if len(b) < 5 {
-        return nil, errors.New("VP8L stream too short for alpha payload")
+
+    payload := stream.Bytes()[4:]
+    if len(payload) > len(alpha) {
+        return append([]byte{0}, alpha...), nil
     }
-    // Strip the 5-byte VP8L header; the decoder re-synthesizes it from
-    // VP8X dimensions when parsing the ALPH chunk.
-    return b[5:], nil
+    payload[0] = 1
+    return payload, nil
 }
 
 // EncodeAll writes the provided animation sequence to the specified io.Writer in WebP format.
@@ -320,30 +291,20 @@ func EncodeAllContext(ctx context.Context, w io.Writer, ani *Animation, o *Optio
     }
 
     meta := optionsMetadata(o)
-    buf := &bytes.Buffer{}
 
     // Chunk order per the WebP container spec: VP8X, ICCP, ANIM+frames,
     // EXIF, XMP.
-    writeChunkVP8X(buf, bounds, alpha, true, meta)
-    writeMetaChunk(buf, "ICCP", meta.icc)
+    anim := binary.LittleEndian.AppendUint32(nil, ani.BackgroundColor)
+    anim = binary.LittleEndian.AppendUint16(anim, ani.LoopCount)
 
-    buf.Write([]byte("ANIM"))
-    binary.Write(buf, binary.LittleEndian, uint32(6))
-    binary.Write(buf, binary.LittleEndian, uint32(ani.BackgroundColor))
-    binary.Write(buf, binary.LittleEndian, uint16(ani.LoopCount))
+    parts := appendChunkVP8X(nil, bounds, alpha, true, meta)
+    parts = appendMetaChunk(parts, "ICCP", meta.icc)
+    parts = appendChunk(parts, "ANIM", anim)
+    parts = append(parts, frames...)
+    parts = appendMetaChunk(parts, "EXIF", meta.exif)
+    parts = appendMetaChunk(parts, "XMP ", meta.xmp)
 
-    buf.Write(frames.Bytes())
-
-    writeMetaChunk(buf, "EXIF", meta.exif)
-    writeMetaChunk(buf, "XMP ", meta.xmp)
-
-    w.Write([]byte("RIFF"))
-    binary.Write(w, binary.LittleEndian, uint32(4 + buf.Len()))
-
-    w.Write([]byte("WEBP"))
-    w.Write(buf.Bytes())
-
-    return nil
+    return writeFile(w, parts)
 }
 
 // metadata bundles the optional ICC/EXIF/XMP payloads pulled from Options so
@@ -370,20 +331,19 @@ func optionsMetadata(o *Options) metadata {
     return metadata{icc: o.ICCProfile, exif: o.EXIF, xmp: o.XMP}
 }
 
-// writeMetaChunk emits a metadata sub-chunk (ICCP/EXIF/XMP) with even-length
-// padding. It is a no-op for empty payloads so callers can invoke it
-// unconditionally. fourCC must be exactly four bytes (e.g. "XMP " with a
-// trailing space).
-func writeMetaChunk(buf *bytes.Buffer, fourCC string, payload []byte) {
+// appendMetaChunk appends a metadata chunk (ICCP/EXIF/XMP). It is a no-op for
+// empty payloads so callers can invoke it unconditionally.
+func appendMetaChunk(parts [][]byte, fourCC string, payload []byte) [][]byte {
     if len(payload) == 0 {
-        return
+        return parts
     }
-    buf.Write([]byte(fourCC))
-    binary.Write(buf, binary.LittleEndian, uint32(len(payload)))
-    buf.Write(payload)
-    if len(payload)&1 == 1 {
-        buf.WriteByte(0)
-    }
+    return appendChunk(parts, fourCC, payload)
+}
+
+func appendChunkVP8X(parts [][]byte, bounds image.Rectangle, flagAlpha, flagAni bool, meta metadata) [][]byte {
+    buf := &bytes.Buffer{}
+    writeChunkVP8X(buf, bounds, flagAlpha, flagAni, meta)
+    return append(parts, buf.Bytes())
 }
 
 func writeChunkVP8X(buf *bytes.Buffer, bounds image.Rectangle, flagAlpha, flagAni bool, meta metadata) {
@@ -422,7 +382,8 @@ func writeChunkVP8X(buf *bytes.Buffer, bounds image.Rectangle, flagAlpha, flagAn
     buf.Write([]byte{byte(dy), byte(dy >> 8), byte(dy >> 16)})
 }
 
-func writeFrames(ctx context.Context, ani *Animation, o *Options) (*bytes.Buffer, bool, error) {
+// writeFrames returns the ANMF chunks of an animation, in parts.
+func writeFrames(ctx context.Context, ani *Animation, o *Options) ([][]byte, bool, error) {
     if len(ani.Images) == 0 {
         return nil, false, errors.New("must provide at least one image")
     }
@@ -467,7 +428,7 @@ func writeFrames(ctx context.Context, ani *Animation, o *Options) (*bytes.Buffer
     // assembled in frame order, leaving the output byte-identical to a serial
     // run.
     n := len(ani.Images)
-    payloads := make([][]byte, n)
+    payloads := make([][][]byte, n)
     alphas := make([]bool, n)
     err := parallelFor(ctx, n, func(i int) error {
         payload, alpha, err := encodeFramePayload(ctx, ani.Images[i], lossy, quality, method, nearLossless)
@@ -482,16 +443,21 @@ func writeFrames(ctx context.Context, ani *Animation, o *Options) (*bytes.Buffer
         return nil, false, err
     }
 
-    buf := &bytes.Buffer{}
+    var parts [][]byte
     var hasAlpha bool
     for i, img := range ani.Images {
         hasAlpha = hasAlpha || alphas[i]
 
-        w := &bitWriter{Buffer: buf}
+        // ANMF payload = 16-byte frame header + sub-chunks (which already
+        // contain their own headers + padding).
+        size := 16
+        for _, p := range payloads[i] {
+            size += len(p)
+        }
+
+        w := &bitWriter{Buffer: &bytes.Buffer{}}
         w.writeBytes([]byte("ANMF"))
-        // ANMF payload = 16-byte frame header + framePayload (which
-        // already contains its own sub-chunk headers + padding).
-        w.writeBits(uint64(16+len(payloads[i])), 32)
+        w.writeBits(uint64(size), 32)
 
         // WebP specs requires frame offsets to be divided by 2
         w.writeBits(uint64(img.Bounds().Min.X/2), 24)
@@ -505,52 +471,43 @@ func writeFrames(ctx context.Context, ani *Animation, o *Options) (*bytes.Buffer
         w.writeBits(uint64(0), 1)
         w.writeBits(uint64(0), 6)
 
-        w.Buffer.Write(payloads[i])
+        parts = append(parts, w.Buffer.Bytes())
+        parts = append(parts, payloads[i]...)
     }
 
-    return buf, hasAlpha, nil
+    return parts, hasAlpha, nil
 }
 
-// encodeFramePayload encodes a single animation frame into the bytes that go
-// inside its ANMF chunk (an optional ALPH chunk plus a VP8/VP8L sub-chunk). It
+// encodeFramePayload encodes a single animation frame into the sub-chunks that
+// go inside its ANMF chunk (an optional ALPH chunk plus a VP8/VP8L one). It
 // holds no shared state, so writeFrames can call it from many goroutines.
-func encodeFramePayload(ctx context.Context, img image.Image, lossy bool, quality float32, method, nearLossless int) ([]byte, bool, error) {
-    var framePayload bytes.Buffer
-    var alpha bool
-
-    if lossy {
-        // Lossy animation frame: optional ALPH (if image has alpha) followed
-        // by a VP8 color chunk, both wrapped in the ANMF.
-        alphaPlane := vp8enc.ExtractAlpha(img)
-        if alphaPlane != nil {
-            writeChunkALPH(&framePayload, img.Bounds(), alphaPlane)
-            alpha = true
-        }
-        var vp8 bytes.Buffer
-        if err := vp8enc.EncodeFrameContext(ctx, &vp8, img, vp8enc.EncodeOptions{
-            Quality: quality,
-            Method:  method,
-        }); err != nil {
-            return nil, false, err
-        }
-        writeChunkVP8(&framePayload, vp8.Bytes())
-    } else {
-        stream, a, err := writeBitStream(img, method, nearLossless)
+func encodeFramePayload(ctx context.Context, img image.Image, lossy bool, quality float32, method, nearLossless int) ([][]byte, bool, error) {
+    if !lossy {
+        stream, alpha, err := writeBitStream(ctx, img, method, nearLossless)
         if err != nil {
             return nil, false, err
         }
-        // VP8L sub-chunk inside ANMF. Use the same fourcc/size/pad pattern as
-        // writeChunkVP8 for consistency.
-        framePayload.Write([]byte("VP8L"))
-        binary.Write(&framePayload, binary.LittleEndian, uint32(stream.Len()))
-        framePayload.Write(stream.Bytes())
-        if stream.Len()&1 == 1 {
-            framePayload.WriteByte(0)
-        }
-        alpha = a
+        return appendChunk(nil, "VP8L", stream.Bytes()), alpha, nil
     }
 
-    return framePayload.Bytes(), alpha, nil
+    var parts [][]byte
+    alphaPlane := vp8enc.ExtractAlpha(img)
+    if alphaPlane != nil {
+        payload, err := alphaPayload(ctx, alphaPlane, img.Bounds().Dx(), img.Bounds().Dy())
+        if err != nil {
+            return nil, false, err
+        }
+        parts = appendChunk(parts, "ALPH", payload)
+    }
+
+    var vp8 bytes.Buffer
+    if err := vp8enc.EncodeFrameContext(ctx, &vp8, img, vp8enc.EncodeOptions{
+        Quality: quality,
+        Method:  method,
+    }); err != nil {
+        return nil, false, err
+    }
+    return appendChunk(parts, "VP8 ", vp8.Bytes()), alphaPlane != nil, nil
 }
 
 // parallelFor runs fn(0..n-1) across up to GOMAXPROCS worker goroutines and
@@ -622,7 +579,7 @@ func nearLosslessLevel(o *Options) int {
     return o.NearLossless
 }
 
-func writeBitStream(img image.Image, effort, nearLossless int) (*bytes.Buffer, bool, error) {
+func writeBitStream(ctx context.Context, img image.Image, effort, nearLossless int) (*bytes.Buffer, bool, error) {
     if img == nil {
         return nil, false, errors.New("image is nil")
     }
@@ -635,87 +592,84 @@ func writeBitStream(img image.Image, effort, nearLossless int) (*bytes.Buffer, b
         return nil, false, errors.New("invalid image size")
     }
 
-    _, isIndexed := img.(*image.Paletted)
+    transforms := defaultTransforms
+    if _, isIndexed := img.(*image.Paletted); isIndexed {
+        transforms = paletteTransforms
+    }
 
-    // rgba is the working copy of the source. draw.Draw with Src overwrites
-    // every byte, so its Pix can come from the pool uncleared.
-    rw, rh := img.Bounds().Dx(), img.Bounds().Dy()
-    pixBuf := getByteBuf(rw * rh * 4)
-    defer putByteBuf(pixBuf)
-    rgba := &image.NRGBA{Pix: *pixBuf, Stride: rw * 4, Rect: image.Rect(0, 0, rw, rh)}
-    draw.Draw(rgba, rgba.Bounds(), img, img.Bounds().Min, draw.Src)
+    pixels, opaque := flatten(img)
+    stream, err := encodePixels(ctx, pixels, img.Bounds().Dx(), img.Bounds().Dy(), opaque, transforms, effort, nearLossless)
+    return stream, !opaque, err
+}
 
-    var transforms [4]bool
-    transforms[transformPredict] = !isIndexed
-    transforms[transformColor] = false
-    transforms[transformSubGreen] = !isIndexed
-    transforms[transformColorIndexing] = isIndexed
+var (
+    defaultTransforms = [4]bool{transformPredict: true, transformSubGreen: true}
+    paletteTransforms = [4]bool{transformColorIndexing: true}
+)
 
-    data, err := encodeData(rgba, transforms, effort)
+// encodePixels returns a whole VP8L bit stream. It uses pixels as its working
+// memory.
+func encodePixels(ctx context.Context, pixels []uint32, width, height int, opaque bool, transforms [4]bool, effort, nearLossless int) (*bytes.Buffer, error) {
+    isIndexed := transforms[transformColorIndexing]
+
+    var near []uint32
+    if nearLossless > 0 && !isIndexed {
+        near = slices.Clone(pixels)
+        applyNearLossless(near, width, height, nearLossless)
+    }
+
+    // Auto-palette: a non-indexed image with <= 256 distinct colors (logos,
+    // screenshots, line art) often packs far smaller via the color-indexing
+    // transform. Try it under effort and keep it only when it wins.
+    tryPalette := effort > 0 && !isIndexed && hasFewColors(pixels)
+
+    data, err := encodeData(ctx, pixels, width, height, opaque, transforms, effort)
     if err != nil {
-        return nil, false, err
+        return nil, err
     }
 
     // Near-lossless: also encode a precision-reduced copy and keep whichever
     // is smaller. Discretization shrinks noisy/photographic content but can
     // grow clean synthetic gradients, so the fallback guarantees the output is
     // never larger than plain lossless while honoring the error bound.
-    if nearLossless > 0 && !isIndexed {
-        nb := getByteBuf(len(rgba.Pix))
-        near := &image.NRGBA{Pix: (*nb)[:len(rgba.Pix)], Stride: rgba.Stride, Rect: rgba.Rect}
-        copy(near.Pix, rgba.Pix)
-        applyNearLossless(near, nearLossless)
-        nearData, err := encodeData(near, transforms, effort)
-        putByteBuf(nb)
+    if near != nil {
+        nearData, err := encodeData(ctx, near, width, height, opaque, transforms, effort)
         if err != nil {
-            return nil, false, err
+            return nil, err
         }
         if nearData.Len() < data.Len() {
             data = nearData
         }
     }
 
-    // Auto-palette: a non-indexed image with <= 256 distinct colors (logos,
-    // screenshots, line art) often packs far smaller via the color-indexing
-    // transform. Try it under effort and keep it only when it wins.
-    if effort > 0 && !isIndexed && hasFewColors(rgba) {
-        var palTransforms [4]bool
-        palTransforms[transformColorIndexing] = true
-        if palData, err := encodeData(rgba, palTransforms, effort); err == nil && palData.Len() < data.Len() {
+    if tryPalette {
+        palData, err := encodeData(ctx, pixels, width, height, opaque, paletteTransforms, effort)
+        if err != nil {
+            return nil, err
+        }
+        if palData.Len() < data.Len() {
             data = palData
         }
     }
 
-    b := &bytes.Buffer{}
-    s := &bitWriter{Buffer: b}
-
-    // The bit-stream header is exactly 40 bits (a whole number of bytes), so s
-    // is byte-aligned here and the data block's bytes can be spliced in
-    // directly. Alpha is untouched by near-lossless, so the flag is stable.
-    writeBitStreamHeader(s, rgba.Bounds(), !rgba.Opaque())
-    s.writeBytes(data.Bytes())
-
-    s.alignByte()
-
-    if b.Len() % 2 != 0 {
-        b.Write([]byte{0x00})
+    if data.Len() % 2 != 0 {
+        data.WriteByte(0x00)
     }
 
-    return b, !rgba.Opaque(), nil
+    return data, nil
 }
 
-// hasFewColors reports whether img has at most 256 distinct RGBA colors, the
+// hasFewColors reports whether there are at most 256 distinct colors, the
 // precondition for the color-indexing (palette) transform. It bails out as
 // soon as a 257th color appears, so it is cheap on full-color images.
-func hasFewColors(img *image.NRGBA) bool {
-    seen := make(map[uint32]struct{}, 257)
-    for i := 0; i+4 <= len(img.Pix); i += 4 {
-        key := uint32(img.Pix[i])<<24 | uint32(img.Pix[i+1])<<16 | uint32(img.Pix[i+2])<<8 | uint32(img.Pix[i+3])
-        if _, ok := seen[key]; !ok {
-            seen[key] = struct{}{}
-            if len(seen) > 256 {
-                return false
-            }
+func hasFewColors(pixels []uint32) bool {
+    table := &colorTable{}
+    for i, p := range pixels {
+        if i > 0 && p == pixels[i - 1] {
+            continue
+        }
+        if table.number(p) < 0 {
+            return false
         }
     }
     return true
@@ -725,64 +679,98 @@ func hasFewColors(img *image.NRGBA) bool {
 // px tiles) used by the fast path and as the historical default.
 const defaultPredictBits = 4
 
+// defaultCacheBits is the color-cache size (in bits) used by the fast path.
+const defaultCacheBits = 4
+
 // predictBitsCandidates are the predictor-transform tile sizes the effort
 // search tries (2..6 → 4..64 px tiles). Smaller tiles adapt the predictor more
 // finely but cost more block-image overhead; the best tradeoff is image-
 // dependent, so we measure real encoded size for each.
 var predictBitsCandidates = []int{2, 3, 4, 5, 6}
 
-// encodeData produces the VP8L data block (everything after the bit-stream
-// header) into a fresh byte-aligned buffer, running the effort search when
-// effort > 0. Splitting this out lets writeBitStream encode several candidate
-// pixel buffers (e.g. exact vs near-lossless) and keep the smallest.
-func encodeData(img image.Image, transforms [4]bool, effort int) (*bytes.Buffer, error) {
-    if effort <= 0 {
-        return buildBitStreamData(img, transforms, 0, defaultPredictBits)
-    }
-    return searchBestData(img, transforms, effort)
-}
+// encodeData produces a VP8L bit stream, running the effort search when
+// effort > 0. The search leaves pixels as they are, the fast path does not.
+func encodeData(ctx context.Context, pixels []uint32, width, height int, opaque bool, transforms [4]bool, effort int) (*bytes.Buffer, error) {
+    var best *mainImage
+    cacheBits := defaultCacheBits
 
-// searchBestData builds the VP8L data block under a non-zero effort: it picks
-// the predictor tile size that encodes smallest, then does the final build at
-// that size with the color-cache search enabled. Because defaultPredictBits is
-// among the candidates and the color-cache search includes the default size,
-// the result is never larger than the effort-0 output.
-func searchBestData(img image.Image, transforms [4]bool, effort int) (*bytes.Buffer, error) {
-    bestBits := defaultPredictBits
-    if transforms[transformPredict] {
-        bestLen := -1
-        for _, pb := range predictBitsCandidates {
-            // Tile-size selection uses the fixed default cache (effort 0) so
-            // the candidates are compared cheaply and fairly.
-            buf, err := buildBitStreamData(img, transforms, 0, pb)
-            if err != nil {
-                return nil, err
-            }
-            if bestLen < 0 || buf.Len() < bestLen {
-                bestLen, bestBits = buf.Len(), pb
-            }
+    if effort <= 0 {
+        best = &mainImage{pixels: pixels}
+        if err := best.prepare(ctx, width, height, opaque, transforms, defaultPredictBits); err != nil {
+            return nil, err
+        }
+    } else {
+        var err error
+        if best, err = searchPredictBits(ctx, pixels, width, height, opaque, transforms); err != nil {
+            return nil, err
+        }
+        if cacheBits, err = bestCacheBits(ctx, best.pixels, best.copies); err != nil {
+            return nil, err
         }
     }
-    return buildBitStreamData(img, transforms, effort, bestBits)
+
+    writePixels(best.w, best.pixels, best.copies, true, cacheBits)
+    best.w.alignByte()
+    return best.w.Buffer, nil
 }
 
-// buildBitStreamData encodes one VP8L data block into a fresh, byte-aligned
-// buffer so the caller can measure its size or splice it into the stream.
-func buildBitStreamData(img image.Image, transforms [4]bool, effort, predictBits int) (*bytes.Buffer, error) {
-    buf := &bytes.Buffer{}
-    bw := &bitWriter{Buffer: buf}
-    if err := writeBitStreamData(bw, img, 4, effort, predictBits, transforms); err != nil {
-        return nil, err
+// searchPredictBits prepares the image with the predictor tile size that
+// encodes smallest. The candidates are compared with the default color cache;
+// because defaultPredictBits is among them and bestCacheBits tries the default
+// cache, the result is never larger than the effort-0 output.
+func searchPredictBits(ctx context.Context, pixels []uint32, width, height int, opaque bool, transforms [4]bool) (*mainImage, error) {
+    candidates := []int{defaultPredictBits}
+    if transforms[transformPredict] {
+        candidates = predictBitsCandidates
     }
-    bw.alignByte()
-    return buf, nil
+
+    var best, next *mainImage
+    bestLen := 0
+    for _, bits := range candidates {
+        if next == nil {
+            next = &mainImage{}
+        }
+
+        next.pixels = append(next.pixels[:0], pixels...)
+        if err := next.prepare(ctx, width, height, opaque, transforms, bits); err != nil {
+            return nil, err
+        }
+
+        if n := (next.w.bitLen() + pixelsBitLen(next.pixels, next.copies, defaultCacheBits) + 7) / 8; best == nil || n < bestLen {
+            bestLen = n
+            best, next = next, best
+        }
+    }
+    return best, nil
 }
 
-func writeBitStreamHeader(w *bitWriter, bounds image.Rectangle, hasAlpha bool) {
+// mainImage is an image that is ready for its last step: w holds the header
+// and the transforms, pixels what they left to write.
+type mainImage struct {
+    w       *bitWriter
+    pixels  []uint32
+    copies  [][]copyRun
+}
+
+func (m *mainImage) prepare(ctx context.Context, width, height int, opaque bool, transforms [4]bool, predictBits int) error {
+    m.w = &bitWriter{Buffer: &bytes.Buffer{}}
+    writeBitStreamHeader(m.w, width, height, !opaque)
+
+    var err error
+    m.pixels, width, err = writeTransforms(ctx, m.w, m.pixels, width, height, defaultCacheBits, predictBits, transforms)
+    if err != nil {
+        return err
+    }
+
+    m.copies, err = findCopies(ctx, m.pixels, width)
+    return err
+}
+
+func writeBitStreamHeader(w *bitWriter, width, height int, hasAlpha bool) {
     w.writeBits(0x2f, 8)
 
-    w.writeBits(uint64(bounds.Dx() - 1), 14)
-    w.writeBits(uint64(bounds.Dy() - 1), 14)
+    w.writeBits(uint64(width - 1), 14)
+    w.writeBits(uint64(height - 1), 14)
 
     if hasAlpha {
         w.writeBits(1, 1)
@@ -793,34 +781,24 @@ func writeBitStreamHeader(w *bitWriter, bounds image.Rectangle, hasAlpha bool) {
     w.writeBits(0, 3)
 }
 
-func writeBitStreamData(w *bitWriter, img image.Image, colorCacheBits, effort, predictBits int, transforms [4]bool) error {
-    width := img.Bounds().Dx()
-    height := img.Bounds().Dy()
-
-    // pixels is the mutable working copy of the image. Recycle its backing
-    // buffer through the pool; the palette transform may rebind pixels to a
-    // narrower packed buffer, but pbuf still references the original, so it is
-    // released correctly at return.
-    pbuf := getPixelBuf(width * height)
-    defer putPixelBuf(pbuf)
-    pixels := *pbuf
-    if err := flattenInto(img, pixels); err != nil {
-        return err
-    }
-
+// writeTransforms applies the transforms to pixels, in place, and writes what a
+// decoder needs to undo them. It returns the pixels that are left and their new
+// width.
+func writeTransforms(ctx context.Context, w *bitWriter, pixels []uint32, width, height, colorCacheBits, predictBits int, transforms [4]bool) ([]uint32, int, error) {
     if transforms[transformColorIndexing] {
         w.writeBits(1, 1)
         w.writeBits(3, 2)
        
-        pal, pw, err := applyPaletteTransform(&pixels, width, height)
+        pal, pw, err := applyPaletteTransform(pixels, width, height)
         if err != nil {
-            return err
+            return nil, 0, err
         }
 
         width = pw
+        pixels = pixels[:width * height]
        
         w.writeBits(uint64(len(pal) - 1), 8);
-        writeImageData(w, pal, len(pal), 1, false, colorCacheBits);
+        writeImageData(w, pal, len(pal), false, colorCacheBits);
     }
 
     if transforms[transformSubGreen] {
@@ -834,59 +812,65 @@ func writeBitStreamData(w *bitWriter, img image.Image, colorCacheBits, effort, p
         w.writeBits(1, 1)
         w.writeBits(1, 2)
 
-        bits, bw, bh, blocks := applyColorTransform(pixels, width, height)
+        bits, bw, _, blocks := applyColorTransform(pixels, width, height)
 
         w.writeBits(uint64(bits - 2), 3);
-        writeImageData(w, blocks, bw, bh, false, colorCacheBits)
+        writeImageData(w, blocks, bw, false, colorCacheBits)
     }
 
     if transforms[transformPredict] {
         w.writeBits(1, 1)
         w.writeBits(0, 2)
 
-        bits, bw, bh, blocks := applyPredictTransform(pixels, width, height, predictBits)
+        bits, bw, _, blocks, err := applyPredictTransform(ctx, pixels, width, height, predictBits)
+        if err != nil {
+            return nil, 0, err
+        }
 
         w.writeBits(uint64(bits - 2), 3);
-        writeImageData(w, blocks, bw, bh, false, colorCacheBits)
+        writeImageData(w, blocks, bw, false, colorCacheBits)
     }
 
     w.writeBits(0, 1) // end of transform
 
-    // The main image data dominates the output. With a non-zero effort,
-    // search for the color-cache size that encodes it smallest instead of
-    // using the fixed default; the result is byte-different but always
-    // losslessly decodable. effort 0 preserves the historical output.
-    mainCacheBits := colorCacheBits
-    if effort > 0 {
-        mainCacheBits = bestMainCacheBits(pixels, width, height)
-    }
-    writeImageData(w, pixels, width, height, true, mainCacheBits)
-
-    return nil
+    return pixels, width, nil
 }
 
 // maxLosslessCacheBits is the largest VP8L color-cache size (in bits) the
 // search considers. The spec allows 1..11; 0 means no cache.
 const maxLosslessCacheBits = 11
 
-// bestMainCacheBits returns the color-cache size (in bits, 0 = no cache) that
-// encodes the main image data smallest. It trial-encodes the pixels with each
-// candidate size into a throwaway bit writer and keeps the cheapest. Because
-// VP8L is lossless, the choice only affects size, never the decoded pixels.
-func bestMainCacheBits(pixels []color.NRGBA, width, height int) int {
+// bestCacheBits returns the color-cache size (in bits, 0 = no cache) that
+// encodes the main image data smallest. Because VP8L is lossless, the choice
+// only affects size, never the decoded pixels.
+func bestCacheBits(ctx context.Context, pixels []uint32, copies [][]copyRun) (int, error) {
     best, bestBits := 0, -1
     for cb := 0; cb <= maxLosslessCacheBits; cb++ {
-        scratch := &bitWriter{Buffer: &bytes.Buffer{}}
-        writeImageData(scratch, pixels, width, height, true, cb)
-        bits := scratch.Buffer.Len()*8 + scratch.BitBufferSize
-        if bestBits < 0 || bits < bestBits {
+        if err := ctx.Err(); err != nil {
+            return 0, err
+        }
+        if bits := pixelsBitLen(pixels, copies, cb); bestBits < 0 || bits < bestBits {
             best, bestBits = cb, bits
         }
     }
-    return best
+    return best, nil
 }
 
-func writeImageData(w *bitWriter, pixels []color.NRGBA, width, height int, isRecursive bool, colorCacheBits int) {
+func writeImageData(w *bitWriter, pixels []uint32, width int, isRecursive bool, colorCacheBits int) {
+    copies, _ := findCopies(context.Background(), pixels, width)
+    writePixels(w, pixels, copies, isRecursive, colorCacheBits)
+}
+
+// pixelsBitLen returns the number of bits writePixels writes for a main image.
+func pixelsBitLen(pixels []uint32, copies [][]copyRun, colorCacheBits int) int {
+    w := &bitWriter{Buffer: &bytes.Buffer{}}
+    histos := computeHistograms(pixels, copies, colorCacheBits)
+    codes := writePixelsHeader(w, histos, true, colorCacheBits)
+    return w.bitLen() + codedBitLen(histos, codes)
+}
+
+// writePixelsHeader writes everything that precedes the codes of the pixels.
+func writePixelsHeader(w *bitWriter, histos [][]int, isRecursive bool, colorCacheBits int) [][]huffmanCode {
     if colorCacheBits > 0 {
         w.writeBits(1, 1)
         w.writeBits(uint64(colorCacheBits), 4) 
@@ -898,10 +882,6 @@ func writeImageData(w *bitWriter, pixels []color.NRGBA, width, height int, isRec
         w.writeBits(0, 1)
     }
 
-    scratch := getLZ77Scratch(len(pixels))
-    encoded := encodeImageData(pixels, width, height, colorCacheBits, scratch)
-    histos := computeHistograms(encoded, colorCacheBits)
-
     var codes [][]huffmanCode
     for i := 0; i < 5; i++ {
         // WebP specs requires Huffman codes with maximum depth of 15
@@ -910,215 +890,235 @@ func writeImageData(w *bitWriter, pixels []color.NRGBA, width, height int, isRec
 
         writehuffmanCodes(w, c)
     }
+    return codes
+}
 
-    for i := 0; i < len(encoded); i ++ {
-        w.writeCode(codes[0][encoded[i + 0]])
-        if encoded[i + 0] < 256 {
-            w.writeCode(codes[1][encoded[i + 1]])
-            w.writeCode(codes[2][encoded[i + 2]])
-            w.writeCode(codes[3][encoded[i + 3]])
-            i += 3
-        } else if encoded[i + 0] < 256 + 24 {
-            cnt := prefixEncodeBits(int(encoded[i + 0]) - 256)
-            w.writeBits(uint64(encoded[i + 1]), cnt);
-
-            w.writeCode(codes[4][encoded[i + 2]])
-
-            cnt = prefixEncodeBits(int(encoded[i + 2]))
-            w.writeBits(uint64(encoded[i + 3]), cnt);
-            i += 3
+// codedBitLen returns the number of bits of the codes and their extra bits.
+func codedBitLen(histos [][]int, codes [][]huffmanCode) int {
+    bits := 0
+    for i, histo := range histos {
+        for symbol, count := range histo {
+            bits += count * max(codes[i][symbol].Depth, 0)
         }
     }
-
-    // encoded aliases scratch.encoded and is no longer read past this point.
-    lz77Pool.Put(scratch)
-}
-
-// lz77Scratch holds the large per-call buffers of encodeImageData so they can
-// be reused across the many calls an encode (and especially the effort search)
-// makes, instead of being reallocated each time.
-type lz77Scratch struct {
-    head    []int // 1<<14 hash heads; must be zeroed per use
-    prev    []int // sized to len(pixels)
-    encoded []int // sized to len(pixels)*4
-}
-
-var lz77Pool = sync.Pool{
-    New: func() any { return &lz77Scratch{head: make([]int, 1<<14)} },
-}
-
-// pixelBufPool recycles full-image []color.NRGBA scratch buffers (e.g. the
-// predictor transform's residual plane). A *slice is stored so Put doesn't
-// allocate boxing the slice header.
-var pixelBufPool = sync.Pool{
-    New: func() any { s := []color.NRGBA(nil); return &s },
-}
-
-// getPixelBuf returns a buffer of length n from the pool, growing it if needed.
-// The contents are arbitrary, so the caller must fully write before reading.
-func getPixelBuf(n int) *[]color.NRGBA {
-    p := pixelBufPool.Get().(*[]color.NRGBA)
-    if cap(*p) < n {
-        *p = make([]color.NRGBA, n)
-    } else {
-        *p = (*p)[:n]
+    for prefix, count := range histos[0][256:256 + 24] {
+        bits += count * prefixEncodeBits(prefix)
     }
-    return p
+    for prefix, count := range histos[4] {
+        bits += count * prefixEncodeBits(prefix)
+    }
+    return bits
 }
 
-func putPixelBuf(p *[]color.NRGBA) { pixelBufPool.Put(p) }
+func writePixels(w *bitWriter, pixels []uint32, copies [][]copyRun, isRecursive bool, colorCacheBits int) {
+    histos := computeHistograms(pixels, copies, colorCacheBits)
+    codes := writePixelsHeader(w, histos, isRecursive, colorCacheBits)
 
-// bytePool recycles the Pix byte buffers of the working *image.NRGBA images.
-var bytePool = sync.Pool{
-    New: func() any { s := []byte(nil); return &s },
-}
+    w.Buffer.Grow(codedBitLen(histos, codes) / 8 + 16)
 
-// getByteBuf returns a byte buffer of length n. The caller must overwrite it
-// fully before reading (draw.Draw / copy both do).
-func getByteBuf(n int) *[]byte {
-    p := bytePool.Get().(*[]byte)
-    if cap(*p) < n {
-        *p = make([]byte, n)
-    } else {
-        *p = (*p)[:n]
-    }
-    return p
-}
+    green, red, blue, alpha, distance := packCodes(codes[0]), packCodes(codes[1]), packCodes(codes[2]), packCodes(codes[3]), packCodes(codes[4])
+    red, blue, alpha = red[:256], blue[:256], alpha[:256]
 
-func putByteBuf(p *[]byte) { bytePool.Put(p) }
-
-// getLZ77Scratch returns a scratch whose buffers fit npix pixels. head is
-// cleared because the LZ77 hash table must start empty; prev and encoded are
-// always written before being read within a call, so they need no clearing.
-func getLZ77Scratch(npix int) *lz77Scratch {
-    s := lz77Pool.Get().(*lz77Scratch)
-    clear(s.head)
-    if cap(s.prev) < npix {
-        s.prev = make([]int, npix)
-    } else {
-        s.prev = s.prev[:npix]
-    }
-    if need := npix * 4; cap(s.encoded) < need {
-        s.encoded = make([]int, need)
-    } else {
-        s.encoded = s.encoded[:need]
-    }
-    return s
-}
-
-func encodeImageData(pixels []color.NRGBA, width, height, colorCacheBits int, scratch *lz77Scratch) []int {
-    head := scratch.head
-    prev := scratch.prev
-    cache := make([]color.NRGBA, 1 << colorCacheBits)
-
-    encoded := scratch.encoded
-    cnt := 0
-
-    var distances = []int {
-        96,   73,  55,  39,  23,  13,   5,  1,  255, 255, 255, 255, 255, 255, 255, 255,
-        101,  78,  58,  42,  26,  16,   8,  2,    0,   3,  9,   17,  27,  43,  59,  79,
-        102,  86,  62,  46,  32,  20,  10,  6,    4,   7,  11,  21,  33,  47,  63,  87,
-        105,  90,  70,  52,  37,  28,  18,  14,  12,  15,  19,  29,  38,  53,  71,  91,
-        110,  99,  82,  66,  48,  35,  30,  24,  22,  25,  31,  36,  49,  67,  83, 100,
-        115, 108,  94,  76,  64,  50,  44,  40,  34,  41,  45,  51,  65,  77,  95, 109,
-        118, 113, 103,  92,  80,  68,  60,  56,  54,  57,  61,  69,  81,  93, 104, 114,
-        119, 116, 111, 106,  97,  88,  84,  74,  72,  75,  85,  89,  98, 107, 112, 117,
-    }
-
-    for i := 0; i < len(pixels); i++ {
-        if i + 2 < len(pixels) {
-            h := hash(pixels[i + 0], 14)
-            h ^= hash(pixels[i + 1], 14) * 0x9e3779b9
-            h ^= hash(pixels[i + 2], 14) * 0x85ebca6b
-            h = h % (1 << 14)
-
-            cur := head[h] - 1
-            prev[i] = head[h]
-            head[h] = i + 1
-
-            dis := 0
-            streak := 0
-            for j := 0; j < 8; j++ {
-                // 1 << 20: sliding window size is 2^20 (1,048,576) per WebP specs.
-                // 120: reserved margin for offset adjustments.
-                //
-                // INVARIANT: capping the distance below 2^20 keeps the distance
-                // code (dis+120) < 2^20, so prefixEncodeCode returns a prefix
-                // <= 39 — exactly the size-40 histos[4] in computeHistograms.
-                // Do not loosen this bound without enlarging histos[4].
-                if cur == -1 || i - cur >= 1 << 20 - 120 {
-                    break
+    cache := newColorCache(colorCacheBits)
+    out := w.fastWriter()
+    i := 0
+    for _, chunk := range copies {
+        for _, c := range chunk {
+            for end := i + int(c.literals); i < end; i++ {
+                p := pixels[i]
+                if index, ok := cache.add(p); ok && i > 0 {
+                    out.writeCode(green[256 + 24 + index])
+                    out.flush()
+                    continue
                 }
 
+                out.writeCode(green[p >> 8 & 0xff])
+                out.writeCode(red[p >> 16 & 0xff])
+                out.flush()
+                out.writeCode(blue[p & 0xff])
+                out.writeCode(alpha[p >> 24])
+                out.flush()
+            }
+
+            if c.length == 0 {
+                break
+            }
+
+            s, l := prefixEncodeCode(int(c.length))
+            out.writeCode(green[256 + s])
+            out.writeBits(uint64(l), uint(prefixEncodeBits(s)))
+            out.flush()
+
+            s, l = prefixEncodeCode(int(c.distance))
+            out.writeCode(distance[s])
+            out.flush()
+            out.writeBits(uint64(l), uint(prefixEncodeBits(s)))
+            out.flush()
+
+            for end := i + int(c.length); i < end; i++ {
+                cache.add(pixels[i])
+            }
+        }
+    }
+    out.close()
+}
+
+// colorCache remembers the last pixel with each hash. It stays empty when it has
+// no bits.
+type colorCache struct {
+    pixels  []uint32
+    shift   uint
+}
+
+func newColorCache(bits int) colorCache {
+    if bits == 0 {
+        return colorCache{}
+    }
+    return colorCache{pixels: make([]uint32, 1 << bits), shift: uint(32 - bits)}
+}
+
+// add returns the place of p in the cache, and whether it was there already.
+func (c *colorCache) add(p uint32) (int, bool) {
+    if len(c.pixels) == 0 {
+        return 0, false
+    }
+    i := int(p * hashMultiplier >> (c.shift & 31))
+    found := c.pixels[i] == p
+    c.pixels[i] = p
+    return i, found
+}
+
+// copyRun is a number of pixels that are written one by one, followed by a copy
+// of earlier ones. distance is the distance code of the copy. The last run of an
+// image has no copy: its length is 0.
+type copyRun struct {
+    literals, length, distance uint32
+}
+
+const (
+    // Copies start less than 2^20 (1,048,576) pixels back per WebP specs.
+    // 120: reserved margin for offset adjustments.
+    //
+    // INVARIANT: capping the distance below 2^20 keeps the distance
+    // code (dis+120) < 2^20, so prefixEncodeCode returns a prefix
+    // <= 39 — exactly the size-40 histos[4] in computeHistograms.
+    // Do not loosen this bound without enlarging histos[4].
+    copyWindow      = 1 << 20 - 120
+
+    // Limit the maximum match length to 4096 pixels per WebP specs.
+    maxCopyLength   = 4096
+
+    copyChunkSize   = 1 << 15
+)
+
+// copyFinder holds, for each hash of three pixels, the last place it occurred
+// (head), and for each of these places the one before (prev, a ring that is
+// larger than the window). Places count from 1.
+type copyFinder struct {
+    head    [1 << 14]int32
+    prev    []int32
+}
+
+var copyFinders = sync.Pool{
+    New: func() any { return &copyFinder{} },
+}
+
+// findCopies splits an image into runs. They come in chunks, so that a large
+// image does not make one slice grow over and over.
+func findCopies(ctx context.Context, pixels []uint32, width int) ([][]copyRun, error) {
+    f := copyFinders.Get().(*copyFinder)
+    defer copyFinders.Put(f)
+
+    clear(f.head[:])
+    if size := 1 << bits.Len(uint(min(len(pixels), 1 << 20) - 1)); len(f.prev) < size {
+        f.prev = make([]int32, size)
+    }
+    prev := f.prev
+    mask := len(prev) - 1
+
+    var copies [][]copyRun
+    chunk := make([]copyRun, 0, min(len(pixels) / 3 + 1, copyChunkSize))
+
+    start := 0
+    for i := 0; i + 2 < len(pixels); i++ {
+        if i & 0xffff == 0 && ctx.Err() != nil {
+            return nil, ctx.Err()
+        }
+
+        h := hash(pixels[i + 0], 14)
+        h ^= hash(pixels[i + 1], 14) * 0x9e3779b9
+        h ^= hash(pixels[i + 2], 14) * 0x85ebca6b
+        h = h % (1 << 14)
+
+        place := f.head[h]
+        prev[i & mask] = place
+        f.head[h] = int32(i + 1)
+
+        dis := 0
+        streak := 0
+        limit := min(len(pixels) - i, maxCopyLength)
+        for j := 0; j < 8 && place != 0; j++ {
+            cur := int(place) - 1
+            if i - cur >= copyWindow {
+                break
+            }
+
+            if pixels[cur + streak] == pixels[i + streak] {
+                a, b := pixels[cur:][:limit], pixels[i:][:limit]
                 l := 0
-                // Limit the maximum match length to 4096 pixels per WebP specs.
-                for i + l < len(pixels) && l < 4096 {
-                    if pixels[i + l] != pixels[cur + l] {
-                        break
-                    }
+                for l < limit && a[l] == b[l] {
                     l++
                 }
 
                 if l > streak {
                     streak = l
                     dis = i - cur
+                    if streak == limit {
+                        break
+                    }
                 }
-
-                cur = prev[cur] - 1
             }
 
-            // Only use the match if it is at least 3 pixels long per WebP specs.
-            if streak >= 3 {
-                for j := 0; j < streak; j++ {
-                    h := hash(pixels[i + j], colorCacheBits)
-                    cache[h] = pixels[i + j]
-                }
-                
-                y := dis / width
-                x := dis - y * width
-            
-                code := dis + 120
-                if x <= 8 && y < 8 {
-                    code = distances[y * 16 + 8 - x] + 1
-                } else if x > width - 8 && y < 7 {
-                    code = distances[(y + 1) * 16 + 8 + (width - x)] + 1
-                }
-
-                s, l := prefixEncodeCode(streak)
-                encoded[cnt + 0] = int(s + 256)
-                encoded[cnt + 1] = int(l)
-
-                s, l = prefixEncodeCode(code)
-                encoded[cnt + 2] = int(s)
-                encoded[cnt + 3] = int(l)
-                cnt += 4
-    
-                i += streak - 1
-                continue
-            }
+            place = prev[cur & mask]
         }
 
-        p := pixels[i]
-        if colorCacheBits > 0 {
-            hash := hash(p, colorCacheBits)
-
-            if i > 0 && cache[hash] == p {
-                encoded[cnt] = int(hash + 256 + 24)
-                cnt++
-                continue
+        // Only use the match if it is at least 3 pixels long per WebP specs.
+        if streak >= 3 {
+            if len(chunk) == copyChunkSize {
+                copies = append(copies, chunk)
+                chunk = make([]copyRun, 0, copyChunkSize)
             }
-
-            cache[hash] = p
+            chunk = append(chunk, copyRun{uint32(i - start), uint32(streak), uint32(distanceCode(dis, width))})
+            i += streak - 1
+            start = i + 1
         }
-
-        encoded[cnt+0] = int(p.G)
-        encoded[cnt+1] = int(p.R)
-        encoded[cnt+2] = int(p.B)
-        encoded[cnt+3] = int(p.A)
-        cnt += 4
     }
 
-    return encoded[:cnt]
+    chunk = append(chunk, copyRun{literals: uint32(len(pixels) - start)})
+    return append(copies, chunk), nil
+}
+
+var distanceCodes = [...]int {
+    96,   73,  55,  39,  23,  13,   5,  1,  255, 255, 255, 255, 255, 255, 255, 255,
+    101,  78,  58,  42,  26,  16,   8,  2,    0,   3,  9,   17,  27,  43,  59,  79,
+    102,  86,  62,  46,  32,  20,  10,  6,    4,   7,  11,  21,  33,  47,  63,  87,
+    105,  90,  70,  52,  37,  28,  18,  14,  12,  15,  19,  29,  38,  53,  71,  91,
+    110,  99,  82,  66,  48,  35,  30,  24,  22,  25,  31,  36,  49,  67,  83, 100,
+    115, 108,  94,  76,  64,  50,  44,  40,  34,  41,  45,  51,  65,  77,  95, 109,
+    118, 113, 103,  92,  80,  68,  60,  56,  54,  57,  61,  69,  81,  93, 104, 114,
+    119, 116, 111, 106,  97,  88,  84,  74,  72,  75,  85,  89,  98, 107, 112, 117,
+}
+
+func distanceCode(dis, width int) int {
+    y := dis / width
+    x := dis - y * width
+
+    if x <= 8 && y < 8 {
+        return distanceCodes[y * 16 + 8 - x] + 1
+    } else if x > width - 8 && y < 7 {
+        return distanceCodes[(y + 1) * 16 + 8 + (width - x)] + 1
+    }
+    return dis + 120
 }
 
 func prefixEncodeCode(n int) (int, int) {
@@ -1126,18 +1126,10 @@ func prefixEncodeCode(n int) (int, int) {
         return max(0, n - 1), 0
     }
 
-    shift := 0
-    rem := n - 1
-    for rem > 3 {
-        rem >>= 1
-        shift += 1
-    }
+    shift := bits.Len(uint(n - 1)) - 2
+    rem := (n - 1) >> shift // 2 or 3
 
-    if rem == 2 {
-        return 2 + 2 * shift, n - (2 << shift) - 1
-    }
-
-    return 3 + 2 * shift, n - (3 << shift) - 1
+    return rem + 2 * shift, n - (rem << shift) - 1
 }
 
 func prefixEncodeBits(prefix int) int {
@@ -1148,13 +1140,14 @@ func prefixEncodeBits(prefix int) int {
     return (prefix - 2) >> 1
 }
 
-func hash(c color.NRGBA, shifts int) uint32 {
-    //hash formula including magic number 0x1e35a7bd comes directly from WebP specs!
-    x := uint32(c.A) << 24 | uint32(c.R) << 16 | uint32(c.G) << 8 | uint32(c.B)
-    return (x * 0x1e35a7bd) >> (32 - min(shifts, 32))
+// hashMultiplier comes directly from WebP specs!
+const hashMultiplier = 0x1e35a7bd
+
+func hash(p uint32, shifts int) uint32 {
+    return (p * hashMultiplier) >> (32 - min(shifts, 32))
 }
 
-func computeHistograms(pixels []int, colorCacheBits int) [][]int {
+func computeHistograms(pixels []uint32, copies [][]copyRun, colorCacheBits int) [][]int {
     c := 0
     if colorCacheBits > 0 {
         c = 1 << colorCacheBits
@@ -1165,60 +1158,66 @@ func computeHistograms(pixels []int, colorCacheBits int) [][]int {
         make([]int, 256),
         make([]int, 256),
         make([]int, 256),
-        // Distance prefixes 0..39. Size 40 is safe only because the LZ77
-        // match-window cap (1<<20-120) in encodeImageData bounds the prefix
-        // to <= 39; keep the two in sync.
+        // Distance prefixes 0..39. Size 40 is safe only because copyWindow
+        // bounds the prefix to <= 39; keep the two in sync.
         make([]int, 40),
     }
+    green, red, blue, alpha := histos[0], histos[1][:256], histos[2][:256], histos[3][:256]
 
-    for i := 0; i < len(pixels); i++ {
-        histos[0][pixels[i]]++
-        if(pixels[i] < 256) {
-            histos[1][pixels[i + 1]]++
-            histos[2][pixels[i + 2]]++
-            histos[3][pixels[i + 3]]++
-            i += 3
-        } else if pixels[i] < 256 + 24 {
-            histos[4][pixels[i + 2]]++
-            i += 3
+    cache := newColorCache(colorCacheBits)
+    i := 0
+    for _, chunk := range copies {
+        for _, c := range chunk {
+            for end := i + int(c.literals); i < end; i++ {
+                p := pixels[i]
+                if index, ok := cache.add(p); ok && i > 0 {
+                    green[256 + 24 + index]++
+                    continue
+                }
+
+                green[p >> 8 & 0xff]++
+                red[p >> 16 & 0xff]++
+                blue[p & 0xff]++
+                alpha[p >> 24]++
+            }
+
+            if c.length == 0 {
+                break
+            }
+
+            s, _ := prefixEncodeCode(int(c.length))
+            green[256 + s]++
+            s, _ = prefixEncodeCode(int(c.distance))
+            histos[4][s]++
+
+            for end := i + int(c.length); i < end; i++ {
+                cache.add(pixels[i])
+            }
         }
     }
 
     return histos
 }
 
-func flatten(img image.Image) ([]color.NRGBA, error) {
-    w := img.Bounds().Dx()
-    h := img.Bounds().Dy()
-    pixels := make([]color.NRGBA, w*h)
-    if err := flattenInto(img, pixels); err != nil {
-        return nil, err
-    }
-    return pixels, nil
-}
+// flatten returns the pixels of an image and whether all of them are opaque.
+func flatten(img image.Image) ([]uint32, bool) {
+    b := img.Bounds()
+    w := b.Dx()
+    h := b.Dy()
+    pixels := make([]uint32, w * h)
 
-// flattenInto writes img's pixels into dst (which must have length width*height)
-// so callers can supply a pooled buffer instead of allocating one per call.
-func flattenInto(img image.Image, dst []color.NRGBA) error {
-    w := img.Bounds().Dx()
-    h := img.Bounds().Dy()
-
-    rgba, ok := img.(*image.NRGBA)
-    if !ok {
-        return errors.New("unsupported image format")
-    }
+    rows := vp8enc.NRGBARows(img)
+    opaque := uint32(opaqueBlack)
 
     for y := 0; y < h; y++ {
-        for x := 0; x < w; x++ {
-            i := rgba.PixOffset(x, y)
-            s := rgba.Pix[i : i + 4 : i + 4]
-
-            dst[y * w + x].R = uint8(s[0])
-            dst[y * w + x].G = uint8(s[1])
-            dst[y * w + x].B = uint8(s[2])
-            dst[y * w + x].A = uint8(s[3])
+        line := rows(y)
+        dst := pixels[y * w:][:w]
+        for x := range dst {
+            p := binary.LittleEndian.Uint32(line[x * 4:])
+            opaque &= p
+            dst[x] = p & 0xff00ff00 | p >> 16 & 0xff | p & 0xff << 16
         }
     }
 
-    return nil
+    return pixels, opaque == opaqueBlack
 }

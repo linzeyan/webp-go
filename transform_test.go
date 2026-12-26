@@ -4,6 +4,7 @@ import (
     //------------------------------
     //general
     //------------------------------
+    "context"
     "reflect"
     "encoding/hex"
     "crypto/sha256"
@@ -16,6 +17,22 @@ import (
     //------------------------------
     "testing"
 )
+
+func packPixels(colors []color.NRGBA) []uint32 {
+    pixels := make([]uint32, len(colors))
+    for i, c := range colors {
+        pixels[i] = uint32(c.A) << 24 | uint32(c.R) << 16 | uint32(c.G) << 8 | uint32(c.B)
+    }
+    return pixels
+}
+
+func unpackPixels(pixels []uint32) []color.NRGBA {
+    colors := make([]color.NRGBA, len(pixels))
+    for i, p := range pixels {
+        colors[i] = color.NRGBA{R: uint8(p >> 16), G: uint8(p >> 8), B: uint8(p), A: uint8(p >> 24)}
+    }
+    return colors
+}
 
 func TestApplyPredictTransform(t *testing.T) {
     for id, tt := range []struct {
@@ -62,13 +79,14 @@ func TestApplyPredictTransform(t *testing.T) {
         },
     }{
         img := generateTestImageNRGBA(tt.width, tt.height, 64, true)
-        pixels, err := flatten(img)
+        argb, _ := flatten(img)
+
+        tileBit, bw, bh, blocks, err := applyPredictTransform(context.Background(), argb, tt.width, tt.height, 4)
         if err != nil {
             t.Errorf("test %v: unexpected error %v", id, err)
             continue
         }
-
-        tileBit, bw, bh, blocks := applyPredictTransform(pixels, tt.width, tt.height, 4)
+        pixels := unpackPixels(argb)
 
         if bw != tt.expectedBlockWidth {
             t.Errorf("test %v: expected block width as %v got %v", id, tt.expectedBlockWidth, bw)
@@ -80,7 +98,7 @@ func TestApplyPredictTransform(t *testing.T) {
             continue
         }
 
-        if !reflect.DeepEqual(blocks, tt.expectedBlocks) {
+        if !reflect.DeepEqual(unpackPixels(blocks), tt.expectedBlocks) {
             t.Errorf("test %v: expected blocks as %v got %v", id, tt.expectedBlocks, blocks)
             continue
         }
@@ -106,7 +124,7 @@ func TestApplyPredictTransform(t *testing.T) {
     }
 }
 
-func TestApplyFilter(t *testing.T) {
+func TestPredictRow(t *testing.T) {
     pixels := []color.NRGBA{
         {R: 100, G: 100, B: 100, A: 255}, {R: 50, G: 50, B: 50, A: 255}, {R: 25, G: 25, B: 25, A: 255},
         {R: 200, G: 200, B: 200, A: 255}, {R: 75, G: 75, B: 75, A: 255}, {R: 0, G: 0, B: 0, A: 0}, 
@@ -144,9 +162,10 @@ func TestApplyFilter(t *testing.T) {
         {prediction: 12, x: 1, y: 1, expected: color.NRGBA{R: 150, G: 150, B: 150, A: 255}},
         {prediction: 13, x: 1, y: 1, expected: color.NRGBA{R: 137, G: 137, B: 137, A: 255}},
     } {
-        got := applyFilter(pixels, width, tt.x, tt.y, tt.prediction)
+        out := make([]uint32, 1)
+        predictRow(out, packPixels(pixels), width, tt.x, tt.y, tt.y * width + tt.x, tt.prediction)
 
-        if !reflect.DeepEqual(got, tt.expected) {
+        if got := unpackPixels(out)[0]; got != tt.expected {
             t.Errorf("test %d: mismatch\nexpected: %+v\n     got: %+v", id, tt.expected, got)
         }
     }
@@ -197,13 +216,10 @@ func TestApplyColorTransform(t *testing.T) {
         },
     } {
         img := generateTestImageNRGBA(tt.width, tt.height, 128, true)
-        pixels, err := flatten(img)
-        if err != nil {
-            t.Errorf("test %v: unexpected error %v", id, err)
-            continue
-        }
+        argb, _ := flatten(img)
 
-        tileBit, bw, bh, blocks := applyColorTransform(pixels, tt.width, tt.height)
+        tileBit, bw, bh, blocks := applyColorTransform(argb, tt.width, tt.height)
+        pixels := unpackPixels(argb)
 
         if bw != tt.expectedBlockWidth {
             t.Errorf("test %v: expected block width as %v got %v", id, tt.expectedBlockWidth, bw)
@@ -215,7 +231,7 @@ func TestApplyColorTransform(t *testing.T) {
             continue
         }
 
-        if !reflect.DeepEqual(blocks, tt.expectedBlocks) {
+        if !reflect.DeepEqual(unpackPixels(blocks), tt.expectedBlocks) {
             t.Errorf("test %v: expected blocks as %v got %v", id, tt.expectedBlocks, blocks)
             continue
         }
@@ -273,10 +289,9 @@ func TestApplySubtractGreenTransform(t *testing.T) {
             },
         },
     }{
-        pixels := make([]color.NRGBA, len(tt.inputPixels))
-        copy(pixels, tt.inputPixels)
-
-        applySubtractGreenTransform(pixels)
+        argb := packPixels(tt.inputPixels)
+        applySubtractGreenTransform(argb)
+        pixels := unpackPixels(argb)
 
         if !reflect.DeepEqual(pixels, tt.expectedPixels) {
             t.Errorf("test %d: pixel mismatch\nexpected: %+v\n     got: %+v", id, tt.expectedPixels, pixels)
@@ -297,7 +312,7 @@ func TestApplyPaletteTransform(t *testing.T) {
         }
     }
 
-    _, _, err := applyPaletteTransform(&pixels, 4, 4)
+    _, _, err := applyPaletteTransform(packPixels(pixels), 4, 4)
 
     msg := "palette exceeds 256 colors"
     if err == nil || err.Error() != msg {
@@ -441,11 +456,9 @@ func TestApplyPaletteTransform(t *testing.T) {
             expectedWidth: 4,
         },
     } {
-        // Copy inputPixels to avoid modifying the test case
-        pixels := make([]color.NRGBA, len(tt.pixels))
-        copy(pixels, tt.pixels)
+        argb := packPixels(tt.pixels)
 
-        pal, pw, err := applyPaletteTransform(&pixels, tt.width, tt.height)
+        pal, pw, err := applyPaletteTransform(argb, tt.width, tt.height)
         if err != nil {
             t.Errorf("test %d: unexpected error %v", id, err)
             continue
@@ -456,12 +469,12 @@ func TestApplyPaletteTransform(t *testing.T) {
             continue
         }
 
-        if !reflect.DeepEqual(pal, tt.expectedPalette) {
+        if !reflect.DeepEqual(unpackPixels(pal), tt.expectedPalette) {
             t.Errorf("test %d: palette mismatch expected %+v got %+v", id, tt.expectedPalette, pal)
             continue
         }
 
-        if !reflect.DeepEqual(pixels, tt.expectedPixels) {
+        if pixels := unpackPixels(argb[:pw * tt.height]); !reflect.DeepEqual(pixels, tt.expectedPixels) {
             t.Errorf("test %d: pixel mismatch expected %+v got %+v", id, tt.expectedPixels, pixels)
             continue
         }

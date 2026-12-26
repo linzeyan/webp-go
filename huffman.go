@@ -99,12 +99,6 @@ func buildHuffmanTree(histo []int, maxDepth int) *node {
 func buildhuffmanCodes(histo []int, maxDepth int) []huffmanCode {
     codes := make([]huffmanCode, len(histo))
 
-    tree := buildHuffmanTree(histo, maxDepth)
-    if !tree.IsBranch {
-        codes[tree.Symbol] = huffmanCode{tree.Symbol, 0, -1}
-        return codes
-    }
-    
     nonzero := 0
     for _, w := range histo {
         if w > 0 {
@@ -112,15 +106,31 @@ func buildhuffmanCodes(histo []int, maxDepth int) []huffmanCode {
         }
     }
     symbols := make([]huffmanCode, 0, nonzero)
-    setBitDepths(tree, &symbols, 0)
 
-    sort.Slice(symbols, func(i, j int) bool {
-        if symbols[i].Depth == symbols[j].Depth {
-            return symbols[i].Symbol < symbols[j].Symbol
+    // The least weight buildHuffmanTree gives to a symbol keeps most trees
+    // within the depth it is asked for, but not all of them.
+    for limit := maxDepth; ; limit-- {
+        tree := buildHuffmanTree(histo, limit)
+        if !tree.IsBranch {
+            codes[tree.Symbol] = huffmanCode{tree.Symbol, 0, -1}
+            return codes
         }
 
-        return symbols[i].Depth < symbols[j].Depth
-    })
+        symbols = symbols[:0]
+        setBitDepths(tree, &symbols, 0)
+
+        sort.Slice(symbols, func(i, j int) bool {
+            if symbols[i].Depth == symbols[j].Depth {
+                return symbols[i].Symbol < symbols[j].Symbol
+            }
+
+            return symbols[i].Depth < symbols[j].Depth
+        })
+
+        if symbols[len(symbols) - 1].Depth <= maxDepth {
+            break
+        }
+    }
 
     bits := 0
     prevDepth := 0
