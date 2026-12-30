@@ -50,7 +50,7 @@ jobs:
         # Only upload once (from the newest Go version) to avoid
         # duplicate submissions for the same commit.
         if: matrix.go == '1.26'
-        uses: coverallsapp/github-action@v2
+        uses: coverallsapp/github-action@8d6379e14d29928660c4ba802d8e85393440b329 # v2.3.8
         with:
           file: coverage.out
           format: golang
